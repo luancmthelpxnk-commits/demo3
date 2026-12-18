@@ -455,10 +455,8 @@ PAGES.more = async function () {
     '<div class="more-list">' + cards.join('') + '</div>' +
     '<div class="mob-user-card">' +
       '<div class="small muted">Đang đăng nhập: <b>' + h(u.full_name || u.username || '') + '</b> · ' + h(S.isSuper ? 'Chủ phần mềm' : roleLabel(u.role)) + '</div>' +
-      '<button type="button" class="btn dan" id="more-logout" style="width:100%;margin-top:10px;display:inline-flex;align-items:center;justify-content:center;gap:8px">' + ICON_LOGOUT + '<span>Đăng xuất</span></button>' +
     '</div>'
   );
-  if ($('#more-logout')) $('#more-logout').onclick = logout;
 };
 
 /* ============================== dashboard ============================== */
