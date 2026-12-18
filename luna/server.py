@@ -1,0 +1,2244 @@
+"""G7 Manager v3 — Multi-Tenant SaaS Backend (FastAPI + SQLite)
+- Complete multi-company data isolation (Company A NEVER sees Company B's data)
+- Company self-registration + per-company Admin (Director)
+- Automatic Telegram Bot notifications (Director & Staff chat IDs)
+- Built-in AI Chatbot / Assistant (Google Gemini / OpenAI-compatible + offline rule-based fallback)
+- Telegram Webhook endpoint for interactive AI Q&A straight from Telegram
+- Account expiration days + live countdown + automatic lock/unlock worker
+- Automatic QR code generation & company-scoped QR lookup
+- Strict server-side & client-side RBAC (exact 5-role matrix preserved)
+"""
+from __future__ import annotations
+
+import csv
+import hashlib
+import hmac
+import io
+import json
+import os
+import re
+import secrets
+import shutil
+import sqlite3
+import threading
+import time
+import urllib.error
+import urllib.request
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, Optional
+
+from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
+from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+
+# ---------------------------------------------------------------------------
+# Paths & config
+# ---------------------------------------------------------------------------
+BASE_DIR = Path(__file__).resolve().parent
+WEB_DIR = BASE_DIR / "web"
+DATA_DIR = Path(os.environ.get("G7_DATA_DIR", str(BASE_DIR / "data")))
+DATA_DIR.mkdir(parents=True, exist_ok=True)
+DB_PATH = Path(os.environ.get("G7_DB_PATH", str(DATA_DIR / "g7_v3.db")))
+META_PATH = BASE_DIR / "meta_config.json"
+
+SESSION_COOKIE = "g7_session"
+SESSION_TTL_DAYS = 14
+PBKDF2_ITERS = 120_000
+
+with open(META_PATH, "r", encoding="utf-8") as _f:
+    META = json.load(_f)
+
+MODULES = META["modules"]
+ENTITIES = META["entities"]
+ROLES = META["roles"]
+PERMS_BY_ROLE: dict[str, dict[str, str]] = META["perms_by_role"]
+ENTITY_MAP = {e["name"]: e for e in ENTITIES}
+
+try:
+    import qrcode
+    HAS_QRCODE = True
+except ImportError:
+    HAS_QRCODE = False
+
+# ---------------------------------------------------------------------------
+# Time helpers
+# ---------------------------------------------------------------------------
+VN_TZ = timezone(timedelta(hours=7))
+
+
+def now_utc() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def fmt_dt(dt_obj: Optional[datetime] = None) -> str:
+    d = dt_obj or now_utc().astimezone(VN_TZ)
+    return d.strftime("%Y-%m-%d %H:%M:%S")
+
+
+def fmt_iso(dt_obj: Optional[datetime]) -> str:
+    if not dt_obj:
+        return ""
+    if dt_obj.tzinfo is None:
+        dt_obj = dt_obj.replace(tzinfo=timezone.utc)
+    return dt_obj.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def parse_iso(s: str) -> Optional[datetime]:
+    if not s:
+        return None
+    s = s.strip()
+    for fmt in ("%Y-%m-%dT%H:%M:%SZ", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d"):
+        try:
+            d = datetime.strptime(s, fmt)
+            if fmt.endswith("Z"):
+                return d.replace(tzinfo=timezone.utc)
+            return d.replace(tzinfo=VN_TZ).astimezone(timezone.utc)
+        except ValueError:
+            continue
+    return None
+
+
+def remaining_seconds(expires_at_str: str) -> Optional[int]:
+    exp = parse_iso(expires_at_str)
+    if not exp:
+        return None
+    return int((exp - now_utc()).total_seconds())
+
+
+def clean_company_code(code: str) -> str:
+    c = re.sub(r"[^A-Za-z0-9_-]", "", (code or "").strip().upper())
+    return c[:32]
+
+
+# ---------------------------------------------------------------------------
+# Password hashing
+# ---------------------------------------------------------------------------
+def hash_pin(pin: str) -> str:
+    salt = secrets.token_hex(12)
+    dk = hashlib.pbkdf2_hmac("sha256", pin.encode("utf-8"), salt.encode("utf-8"), PBKDF2_ITERS)
+    return f"pbkdf2${PBKDF2_ITERS}${salt}${dk.hex()}"
+
+
+def verify_pin(pin: str, stored: str) -> bool:
+    if not stored or not pin:
+        return False
+    if stored.startswith("pbkdf2$"):
+        parts = stored.split("$")
+        if len(parts) != 4:
+            return False
+        iters = int(parts[1])
+        salt = parts[2]
+        expected = parts[3]
+        dk = hashlib.pbkdf2_hmac("sha256", pin.encode("utf-8"), salt.encode("utf-8"), iters)
+        return hmac.compare_digest(dk.hex(), expected)
+    return hmac.compare_digest(stored, pin)
+
+
+# ---------------------------------------------------------------------------
+# SQLite helpers & multi-tenant schema
+# ---------------------------------------------------------------------------
+_db_lock = threading.RLock()
+
+
+def get_conn() -> sqlite3.Connection:
+    conn = sqlite3.connect(str(DB_PATH), timeout=15, check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA foreign_keys=OFF")
+    return conn
+
+
+def rows_to_list(rows) -> list[dict[str, Any]]:
+    return [dict(r) for r in rows]
+
+
+TENANT_TABLES = [
+    "users", "categories", "abbrs", "warehouses", "items", "stock",
+    "stock_moves", "shows", "show_items", "dispatches", "dispatch_items",
+    "handovers", "handover_items", "returns", "return_items", "repairs",
+    "purchases", "stocktakes", "stocktake_items", "alerts", "audit",
+]
+
+
+def seed_company_defaults(conn: sqlite3.Connection, company_id: int, company_name: str, company_phone: str = "", company_addr: str = "") -> None:
+    defaults = {
+        "company_name": company_name,
+        "company_short": company_name[:28],
+        "company_addr": company_addr,
+        "company_phone": company_phone,
+        "email": "",
+        "tax_code": "",
+        "website": "",
+        "currency": "VND",
+        "stocktake_cycle_days": "90",
+        "show_lead_hours": "24",
+        "footer_note": "Phiếu chỉ có giá trị trong ngày",
+        "bank_name": "",
+        "bank_acc": "",
+        "bank_owner": "",
+    }
+    for k, v in defaults.items():
+        conn.execute("INSERT OR IGNORE INTO settings(company_id, key, value) VALUES(?, ?, ?)", (company_id, k, v))
+    # Default categories for new company if empty
+    cat_cnt = conn.execute("SELECT COUNT(*) FROM categories WHERE company_id=?", (company_id,)).fetchone()[0]
+    if cat_cnt == 0:
+        for nm in ["Hiệu ứng khói", "Ánh sáng", "Âm thanh", "Màn hình LED", "Sân khấu & khung", "Nguồn & dây", "Phụ tùng"]:
+            conn.execute("INSERT INTO categories(company_id, code, name, kind, note) VALUES(?,?,?,?,?)", (company_id, "", nm, "device", ""))
+    wh_cnt = conn.execute("SELECT COUNT(*) FROM warehouses WHERE company_id=?", (company_id,)).fetchone()[0]
+    if wh_cnt == 0:
+        conn.execute("INSERT INTO warehouses(company_id, code, name, address, keeper_id, active) VALUES(?,?,?,?,?,?)",
+                     (company_id, "KHO-CHINH", "Kho chính", company_addr, 0, 1))
+
+
+def init_db() -> None:
+    with _db_lock:
+        conn = get_conn()
+        cur = conn.cursor()
+        cur.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS companies(
+              id INTEGER PRIMARY KEY AUTOINCREMENT,
+              code TEXT UNIQUE NOT NULL,
+              name TEXT NOT NULL,
+              phone TEXT NOT NULL DEFAULT '',
+              address TEXT NOT NULL DEFAULT '',
+              active INTEGER NOT NULL DEFAULT 1,
+              created_at TEXT NOT NULL DEFAULT '',
+              tg_enabled INTEGER NOT NULL DEFAULT 0,
+              tg_bot_token TEXT NOT NULL DEFAULT '',
+              tg_director_chat_id TEXT NOT NULL DEFAULT '',
+              tg_staff_chat_id TEXT NOT NULL DEFAULT '',
+              ai_provider TEXT NOT NULL DEFAULT 'gemini',
+              ai_api_key TEXT NOT NULL DEFAULT '',
+              ai_model TEXT NOT NULL DEFAULT 'gemini-2.0-flash',
+              ai_system_prompt TEXT NOT NULL DEFAULT ''
+            );
+            CREATE TABLE IF NOT EXISTS users(
+              id INTEGER PRIMARY KEY AUTOINCREMENT,
+              company_id INTEGER NOT NULL DEFAULT 1,
+              username TEXT NOT NULL,
+              full_name TEXT NOT NULL DEFAULT '',
+              role TEXT NOT NULL DEFAULT 'staff',
+              phone TEXT NOT NULL DEFAULT '',
+              pin TEXT NOT NULL DEFAULT '',
+              active INTEGER NOT NULL DEFAULT 1,
+              created_at TEXT NOT NULL DEFAULT '',
+              duration_days INTEGER NOT NULL DEFAULT 0,
+              expires_at TEXT NOT NULL DEFAULT '',
+              auto_lock INTEGER NOT NULL DEFAULT 1,
+              locked_reason TEXT NOT NULL DEFAULT '',
+              last_login_at TEXT NOT NULL DEFAULT '',
+              exp_notified INTEGER NOT NULL DEFAULT 0,
+              UNIQUE(company_id, username)
+            );
+            CREATE TABLE IF NOT EXISTS sessions(
+              token TEXT PRIMARY KEY,
+              user_id INTEGER NOT NULL,
+              company_id INTEGER NOT NULL DEFAULT 1,
+              expires_at TEXT NOT NULL,
+              device_info TEXT NOT NULL DEFAULT ''
+            );
+            CREATE TABLE IF NOT EXISTS settings(
+              company_id INTEGER NOT NULL DEFAULT 1,
+              key TEXT NOT NULL,
+              value TEXT NOT NULL DEFAULT '',
+              PRIMARY KEY(company_id, key)
+            );
+            CREATE TABLE IF NOT EXISTS seqs(
+              company_id INTEGER NOT NULL DEFAULT 1,
+              name TEXT NOT NULL,
+              val INTEGER NOT NULL DEFAULT 0,
+              PRIMARY KEY(company_id, name)
+            );
+            CREATE TABLE IF NOT EXISTS categories(
+              id INTEGER PRIMARY KEY AUTOINCREMENT,
+              company_id INTEGER NOT NULL DEFAULT 1,
+              code TEXT NOT NULL DEFAULT '',
+              name TEXT NOT NULL,
+              kind TEXT NOT NULL DEFAULT 'device',
+              note TEXT NOT NULL DEFAULT ''
+            );
+            CREATE TABLE IF NOT EXISTS abbrs(
+              id INTEGER PRIMARY KEY AUTOINCREMENT,
+              company_id INTEGER NOT NULL DEFAULT 1,
+              code TEXT NOT NULL,
+              meaning TEXT NOT NULL,
+              kind TEXT NOT NULL DEFAULT 'item',
+              note TEXT NOT NULL DEFAULT ''
+            );
+            CREATE TABLE IF NOT EXISTS warehouses(
+              id INTEGER PRIMARY KEY AUTOINCREMENT,
+              company_id INTEGER NOT NULL DEFAULT 1,
+              code TEXT NOT NULL DEFAULT '',
+              name TEXT NOT NULL,
+              address TEXT NOT NULL DEFAULT '',
+              keeper_id INTEGER NOT NULL DEFAULT 0,
+              active INTEGER NOT NULL DEFAULT 1
+            );
+            CREATE TABLE IF NOT EXISTS items(
+              id INTEGER PRIMARY KEY AUTOINCREMENT,
+              company_id INTEGER NOT NULL DEFAULT 1,
+              code TEXT NOT NULL DEFAULT '',
+              name TEXT NOT NULL,
+              abbr TEXT NOT NULL DEFAULT '',
+              category_id INTEGER NOT NULL DEFAULT 0,
+              unit TEXT NOT NULL DEFAULT 'cái',
+              kind TEXT NOT NULL DEFAULT 'device',
+              min_stock INTEGER NOT NULL DEFAULT 0,
+              serial_tracked INTEGER NOT NULL DEFAULT 0,
+              note TEXT NOT NULL DEFAULT '',
+              photo TEXT NOT NULL DEFAULT '',
+              active INTEGER NOT NULL DEFAULT 1,
+              created_at TEXT NOT NULL DEFAULT ''
+            );
+            CREATE TABLE IF NOT EXISTS stock(
+              id INTEGER PRIMARY KEY AUTOINCREMENT,
+              company_id INTEGER NOT NULL DEFAULT 1,
+              item_id INTEGER NOT NULL,
+              warehouse_id INTEGER NOT NULL,
+              qty_total INTEGER NOT NULL DEFAULT 0,
+              qty_avail INTEGER NOT NULL DEFAULT 0,
+              qty_out INTEGER NOT NULL DEFAULT 0,
+              qty_broken INTEGER NOT NULL DEFAULT 0,
+              UNIQUE(company_id, item_id, warehouse_id)
+            );
+            CREATE TABLE IF NOT EXISTS stock_moves(
+              id INTEGER PRIMARY KEY AUTOINCREMENT,
+              company_id INTEGER NOT NULL DEFAULT 1,
+              item_id INTEGER NOT NULL,
+              warehouse_id INTEGER NOT NULL DEFAULT 0,
+              qty INTEGER NOT NULL DEFAULT 0,
+              mtype TEXT NOT NULL DEFAULT 'in',
+              ref_type TEXT NOT NULL DEFAULT '',
+              ref_id INTEGER NOT NULL DEFAULT 0,
+              ref_code TEXT NOT NULL DEFAULT '',
+              note TEXT NOT NULL DEFAULT '',
+              user_id INTEGER NOT NULL DEFAULT 0,
+              created_at TEXT NOT NULL DEFAULT ''
+            );
+            CREATE TABLE IF NOT EXISTS shows(
+              id INTEGER PRIMARY KEY AUTOINCREMENT,
+              company_id INTEGER NOT NULL DEFAULT 1,
+              code TEXT NOT NULL DEFAULT '',
+              title TEXT NOT NULL,
+              customer TEXT NOT NULL DEFAULT '',
+              location TEXT NOT NULL DEFAULT '',
+              contact TEXT NOT NULL DEFAULT '',
+              start_at TEXT NOT NULL DEFAULT '',
+              end_at TEXT NOT NULL DEFAULT '',
+              owner_id INTEGER NOT NULL DEFAULT 0,
+              status TEXT NOT NULL DEFAULT 'draft',
+              note TEXT NOT NULL DEFAULT '',
+              created_at TEXT NOT NULL DEFAULT ''
+            );
+            CREATE TABLE IF NOT EXISTS show_items(
+              id INTEGER PRIMARY KEY AUTOINCREMENT,
+              company_id INTEGER NOT NULL DEFAULT 1,
+              show_id INTEGER NOT NULL,
+              item_id INTEGER NOT NULL,
+              qty INTEGER NOT NULL DEFAULT 1,
+              warehouse_id INTEGER NOT NULL DEFAULT 0,
+              status TEXT NOT NULL DEFAULT 'reserved',
+              note TEXT NOT NULL DEFAULT ''
+            );
+            CREATE TABLE IF NOT EXISTS dispatches(
+              id INTEGER PRIMARY KEY AUTOINCREMENT,
+              company_id INTEGER NOT NULL DEFAULT 1,
+              code TEXT NOT NULL DEFAULT '',
+              show_id INTEGER NOT NULL DEFAULT 0,
+              warehouse_id INTEGER NOT NULL DEFAULT 0,
+              created_by INTEGER NOT NULL DEFAULT 0,
+              wh_by INTEGER NOT NULL DEFAULT 0,
+              wh_at TEXT NOT NULL DEFAULT '',
+              tech_by INTEGER NOT NULL DEFAULT 0,
+              tech_at TEXT NOT NULL DEFAULT '',
+              issued_by INTEGER NOT NULL DEFAULT 0,
+              issued_at TEXT NOT NULL DEFAULT '',
+              status TEXT NOT NULL DEFAULT 'draft',
+              note TEXT NOT NULL DEFAULT '',
+              reject_reason TEXT NOT NULL DEFAULT '',
+              created_at TEXT NOT NULL DEFAULT ''
+            );
+            CREATE TABLE IF NOT EXISTS dispatch_items(
+              id INTEGER PRIMARY KEY AUTOINCREMENT,
+              company_id INTEGER NOT NULL DEFAULT 1,
+              dispatch_id INTEGER NOT NULL,
+              item_id INTEGER NOT NULL,
+              qty_req INTEGER NOT NULL DEFAULT 1,
+              qty_issued INTEGER NOT NULL DEFAULT 0,
+              note TEXT NOT NULL DEFAULT ''
+            );
+            CREATE TABLE IF NOT EXISTS handovers(
+              id INTEGER PRIMARY KEY AUTOINCREMENT,
+              company_id INTEGER NOT NULL DEFAULT 1,
+              code TEXT NOT NULL DEFAULT '',
+              htype TEXT NOT NULL DEFAULT 'issue',
+              show_id INTEGER NOT NULL DEFAULT 0,
+              dispatch_id INTEGER NOT NULL DEFAULT 0,
+              from_user INTEGER NOT NULL DEFAULT 0,
+              to_user INTEGER NOT NULL DEFAULT 0,
+              status TEXT NOT NULL DEFAULT 'pending',
+              note TEXT NOT NULL DEFAULT '',
+              created_by INTEGER NOT NULL DEFAULT 0,
+              created_at TEXT NOT NULL DEFAULT '',
+              confirmed_by INTEGER NOT NULL DEFAULT 0,
+              confirmed_at TEXT NOT NULL DEFAULT ''
+            );
+            CREATE TABLE IF NOT EXISTS handover_items(
+              id INTEGER PRIMARY KEY AUTOINCREMENT,
+              company_id INTEGER NOT NULL DEFAULT 1,
+              handover_id INTEGER NOT NULL,
+              item_id INTEGER NOT NULL,
+              qty INTEGER NOT NULL DEFAULT 1,
+              condition TEXT NOT NULL DEFAULT 'ok',
+              note TEXT NOT NULL DEFAULT ''
+            );
+            CREATE TABLE IF NOT EXISTS returns(
+              id INTEGER PRIMARY KEY AUTOINCREMENT,
+              company_id INTEGER NOT NULL DEFAULT 1,
+              code TEXT NOT NULL DEFAULT '',
+              show_id INTEGER NOT NULL DEFAULT 0,
+              warehouse_id INTEGER NOT NULL DEFAULT 0,
+              created_by INTEGER NOT NULL DEFAULT 0,
+              status TEXT NOT NULL DEFAULT 'draft',
+              note TEXT NOT NULL DEFAULT '',
+              created_at TEXT NOT NULL DEFAULT '',
+              confirmed_by INTEGER NOT NULL DEFAULT 0,
+              confirmed_at TEXT NOT NULL DEFAULT ''
+            );
+            CREATE TABLE IF NOT EXISTS return_items(
+              id INTEGER PRIMARY KEY AUTOINCREMENT,
+              company_id INTEGER NOT NULL DEFAULT 1,
+              return_id INTEGER NOT NULL,
+              item_id INTEGER NOT NULL,
+              qty_expected INTEGER NOT NULL DEFAULT 0,
+              qty_returned INTEGER NOT NULL DEFAULT 0,
+              condition TEXT NOT NULL DEFAULT 'ok',
+              accessory TEXT NOT NULL DEFAULT '',
+              note TEXT NOT NULL DEFAULT '',
+              photo TEXT NOT NULL DEFAULT ''
+            );
+            CREATE TABLE IF NOT EXISTS repairs(
+              id INTEGER PRIMARY KEY AUTOINCREMENT,
+              company_id INTEGER NOT NULL DEFAULT 1,
+              code TEXT NOT NULL DEFAULT '',
+              item_id INTEGER NOT NULL DEFAULT 0,
+              qty INTEGER NOT NULL DEFAULT 1,
+              show_id INTEGER NOT NULL DEFAULT 0,
+              reported_by INTEGER NOT NULL DEFAULT 0,
+              description TEXT NOT NULL DEFAULT '',
+              fault_pos TEXT NOT NULL DEFAULT '',
+              photo TEXT NOT NULL DEFAULT '',
+              status TEXT NOT NULL DEFAULT 'new',
+              technician_id INTEGER NOT NULL DEFAULT 0,
+              due_date TEXT NOT NULL DEFAULT '',
+              cost INTEGER NOT NULL DEFAULT 0,
+              created_at TEXT NOT NULL DEFAULT '',
+              started_at TEXT NOT NULL DEFAULT '',
+              done_at TEXT NOT NULL DEFAULT '',
+              verified_by INTEGER NOT NULL DEFAULT 0,
+              verified_at TEXT NOT NULL DEFAULT '',
+              note TEXT NOT NULL DEFAULT ''
+            );
+            CREATE TABLE IF NOT EXISTS purchases(
+              id INTEGER PRIMARY KEY AUTOINCREMENT,
+              company_id INTEGER NOT NULL DEFAULT 1,
+              code TEXT NOT NULL DEFAULT '',
+              kind TEXT NOT NULL DEFAULT 'part',
+              item_id INTEGER NOT NULL DEFAULT 0,
+              item_name TEXT NOT NULL DEFAULT '',
+              qty INTEGER NOT NULL DEFAULT 1,
+              est_cost INTEGER NOT NULL DEFAULT 0,
+              actual_cost INTEGER NOT NULL DEFAULT 0,
+              supplier TEXT NOT NULL DEFAULT '',
+              status TEXT NOT NULL DEFAULT 'requested',
+              requested_by INTEGER NOT NULL DEFAULT 0,
+              accountant_id INTEGER NOT NULL DEFAULT 0,
+              accountant_at TEXT NOT NULL DEFAULT '',
+              director_id INTEGER NOT NULL DEFAULT 0,
+              director_at TEXT NOT NULL DEFAULT '',
+              reject_reason TEXT NOT NULL DEFAULT '',
+              pay_method TEXT NOT NULL DEFAULT '',
+              pay_ref TEXT NOT NULL DEFAULT '',
+              paid_at TEXT NOT NULL DEFAULT '',
+              received_at TEXT NOT NULL DEFAULT '',
+              warehouse_id INTEGER NOT NULL DEFAULT 0,
+              note TEXT NOT NULL DEFAULT '',
+              created_at TEXT NOT NULL DEFAULT ''
+            );
+            CREATE TABLE IF NOT EXISTS stocktakes(
+              id INTEGER PRIMARY KEY AUTOINCREMENT,
+              company_id INTEGER NOT NULL DEFAULT 1,
+              code TEXT NOT NULL DEFAULT '',
+              warehouse_id INTEGER NOT NULL DEFAULT 0,
+              plan_date TEXT NOT NULL DEFAULT '',
+              status TEXT NOT NULL DEFAULT 'open',
+              assigned_to INTEGER NOT NULL DEFAULT 0,
+              created_by INTEGER NOT NULL DEFAULT 0,
+              created_at TEXT NOT NULL DEFAULT '',
+              note TEXT NOT NULL DEFAULT '',
+              reconciled_at TEXT NOT NULL DEFAULT ''
+            );
+            CREATE TABLE IF NOT EXISTS stocktake_items(
+              id INTEGER PRIMARY KEY AUTOINCREMENT,
+              company_id INTEGER NOT NULL DEFAULT 1,
+              stocktake_id INTEGER NOT NULL,
+              item_id INTEGER NOT NULL,
+              system_qty INTEGER NOT NULL DEFAULT 0,
+              actual_qty INTEGER NOT NULL DEFAULT -1,
+              reason TEXT NOT NULL DEFAULT '',
+              photo TEXT NOT NULL DEFAULT ''
+            );
+            CREATE TABLE IF NOT EXISTS alerts(
+              id INTEGER PRIMARY KEY AUTOINCREMENT,
+              company_id INTEGER NOT NULL DEFAULT 1,
+              level TEXT NOT NULL DEFAULT 'info',
+              atype TEXT NOT NULL DEFAULT '',
+              title TEXT NOT NULL,
+              body TEXT NOT NULL DEFAULT '',
+              entity TEXT NOT NULL DEFAULT '',
+              entity_id INTEGER NOT NULL DEFAULT 0,
+              target_role TEXT NOT NULL DEFAULT '',
+              status TEXT NOT NULL DEFAULT 'open',
+              created_at TEXT NOT NULL DEFAULT '',
+              resolved_at TEXT NOT NULL DEFAULT ''
+            );
+            CREATE TABLE IF NOT EXISTS audit(
+              id INTEGER PRIMARY KEY AUTOINCREMENT,
+              company_id INTEGER NOT NULL DEFAULT 1,
+              user_id INTEGER NOT NULL DEFAULT 0,
+              user_name TEXT NOT NULL DEFAULT '',
+              action TEXT NOT NULL DEFAULT '',
+              entity TEXT NOT NULL DEFAULT '',
+              entity_id INTEGER NOT NULL DEFAULT 0,
+              detail TEXT NOT NULL DEFAULT '',
+              created_at TEXT NOT NULL DEFAULT ''
+            );
+            CREATE TABLE IF NOT EXISTS chat_logs(
+              id INTEGER PRIMARY KEY AUTOINCREMENT,
+              company_id INTEGER NOT NULL,
+              user_id INTEGER NOT NULL DEFAULT 0,
+              channel TEXT NOT NULL DEFAULT 'web',
+              question TEXT NOT NULL,
+              answer TEXT NOT NULL,
+              created_at TEXT NOT NULL DEFAULT ''
+            );
+            """
+        )
+
+        # Safe migrations if upgrading an older DB
+        for t in TENANT_TABLES + ["sessions"]:
+            cols = {r["name"] for r in cur.execute(f"PRAGMA table_info({t})").fetchall()}
+            if "company_id" not in cols:
+                cur.execute(f"ALTER TABLE {t} ADD COLUMN company_id INTEGER NOT NULL DEFAULT 1")
+        u_cols = {r["name"] for r in cur.execute("PRAGMA table_info(users)").fetchall()}
+        if "exp_notified" not in u_cols:
+            cur.execute("ALTER TABLE users ADD COLUMN exp_notified INTEGER NOT NULL DEFAULT 0")
+
+        # Optional env bootstrap for cloud deploy
+        env_user = os.environ.get("ADMIN_USER", "").strip()
+        env_pass = os.environ.get("ADMIN_PASS", "").strip()
+        env_co = clean_company_code(os.environ.get("COMPANY_CODE", "G7MAIN"))
+        env_co_name = os.environ.get("COMPANY_NAME", "G7 Manager")
+        if env_user and env_pass:
+            cnt = cur.execute("SELECT COUNT(*) FROM companies").fetchone()[0]
+            if cnt == 0:
+                c_cur = cur.execute(
+                    "INSERT INTO companies(code, name, active, created_at) VALUES(?,?,1,?)",
+                    (env_co or "G7MAIN", env_co_name, fmt_dt()),
+                )
+                cid = c_cur.lastrowid
+                seed_company_defaults(conn, cid, env_co_name)
+                cur.execute(
+                    "INSERT INTO users(company_id, username, full_name, role, pin, active, created_at, duration_days, expires_at, auto_lock) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                    (cid, env_user, "Giám đốc (Admin)", "director", hash_pin(env_pass), 1, fmt_dt(), 0, "", 0),
+                )
+        conn.commit()
+        conn.close()
+
+
+# ---------------------------------------------------------------------------
+# Telegram Bot & AI Assistant helpers
+# ---------------------------------------------------------------------------
+def _send_telegram_raw(token: str, chat_id: str, text: str) -> tuple[bool, str]:
+    token = (token or "").strip()
+    chat_id = (chat_id or "").strip()
+    if not token or not chat_id:
+        return False, "Thiếu Bot Token hoặc Chat ID."
+    url = f"https://api.telegram.org/bot{token}/sendMessage"
+    payload = json.dumps({"chat_id": chat_id, "text": text[:3900], "disable_web_page_preview": True}).encode("utf-8")
+    req = urllib.request.Request(url, data=payload, headers={"Content-Type": "application/json"}, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            if resp.status == 200:
+                return True, "Đã gửi Telegram thành công."
+            return False, f"Telegram HTTP {resp.status}"
+    except urllib.error.HTTPError as e:
+        return False, f"Lỗi Telegram ({e.code}): {e.read().decode('utf-8', 'ignore')[:180]}"
+    except Exception as e:
+        return False, f"Không kết nối được Telegram: {e}"
+
+
+def notify_company_telegram(company_id: int, target: str, text: str) -> None:
+    """Send Telegram alert asynchronously. target: 'director' | 'staff' | 'both'."""
+    def _worker():
+        try:
+            with _db_lock:
+                conn = get_conn()
+                co = conn.execute("SELECT * FROM companies WHERE id=?", (company_id,)).fetchone()
+                conn.close()
+            if not co or not co["tg_enabled"] or not co["tg_bot_token"]:
+                return
+            header = f"🏢 [{co['name']}]\n"
+            msg = header + text
+            sent_ids = set()
+            if target in ("director", "both") and co["tg_director_chat_id"]:
+                for cid in str(co["tg_director_chat_id"]).split(","):
+                    c = cid.strip()
+                    if c and c not in sent_ids:
+                        _send_telegram_raw(co["tg_bot_token"], c, msg)
+                        sent_ids.add(c)
+            if target in ("staff", "both") and co["tg_staff_chat_id"]:
+                for cid in str(co["tg_staff_chat_id"]).split(","):
+                    c = cid.strip()
+                    if c and c not in sent_ids:
+                        _send_telegram_raw(co["tg_bot_token"], c, msg)
+                        sent_ids.add(c)
+        except Exception:
+            pass
+
+    threading.Thread(target=_worker, daemon=True).start()
+
+
+def build_company_snapshot(conn: sqlite3.Connection, company_id: int) -> dict[str, Any]:
+    co = conn.execute("SELECT id, code, name FROM companies WHERE id=?", (company_id,)).fetchone()
+    items_cnt = conn.execute("SELECT COUNT(*) FROM items WHERE company_id=? AND active=1", (company_id,)).fetchone()[0]
+    sums = conn.execute(
+        "SELECT COALESCE(SUM(qty_total),0) t, COALESCE(SUM(qty_avail),0) a, COALESCE(SUM(qty_out),0) o, COALESCE(SUM(qty_broken),0) b FROM stock WHERE company_id=?",
+        (company_id,),
+    ).fetchone()
+    open_shows = rows_to_list(conn.execute(
+        "SELECT code, title, customer, start_at, status FROM shows WHERE company_id=? AND status NOT IN ('returned','cancelled') ORDER BY start_at ASC LIMIT 8",
+        (company_id,),
+    ).fetchall())
+    open_repairs = rows_to_list(conn.execute(
+        "SELECT r.code, i.name item_name, r.description, r.status FROM repairs r LEFT JOIN items i ON i.id=r.item_id WHERE r.company_id=? AND r.status NOT IN ('verified','unrepairable') ORDER BY r.id DESC LIMIT 8",
+        (company_id,),
+    ).fetchall())
+    open_alerts = rows_to_list(conn.execute(
+        "SELECT level, title FROM alerts WHERE company_id=? AND status='open' ORDER BY id DESC LIMIT 8",
+        (company_id,),
+    ).fetchall())
+    pending_purchases = conn.execute(
+        "SELECT COUNT(*) FROM purchases WHERE company_id=? AND status NOT IN ('received','rejected')",
+        (company_id,),
+    ).fetchone()[0]
+    low_stock = rows_to_list(conn.execute(
+        """SELECT i.name, i.min_stock, st.qty_avail, w.name wname
+           FROM stock st JOIN items i ON i.id=st.item_id JOIN warehouses w ON w.id=st.warehouse_id
+           WHERE st.company_id=? AND i.min_stock > 0 AND st.qty_avail < i.min_stock LIMIT 8""",
+        (company_id,),
+    ).fetchall())
+    exp_users = rows_to_list(conn.execute(
+        "SELECT username, full_name, role, expires_at, active FROM users WHERE company_id=? AND role!='director' AND expires_at!=''",
+        (company_id,),
+    ).fetchall())
+    expiring_soon = []
+    for u in exp_users:
+        sec = remaining_seconds(u["expires_at"])
+        if sec is not None and sec <= 86400 * 3:
+            expiring_soon.append({"username": u["username"], "full_name": u["full_name"], "hours_left": round(max(0, sec) / 3600, 1), "active": u["active"]})
+    return {
+        "company_name": co["name"] if co else "",
+        "company_code": co["code"] if co else "",
+        "items_count": items_cnt,
+        "stock_total": sums["t"],
+        "stock_avail": sums["a"],
+        "stock_out": sums["o"],
+        "stock_broken": sums["b"],
+        "open_shows": open_shows,
+        "open_repairs": open_repairs,
+        "open_alerts": open_alerts,
+        "pending_purchases": pending_purchases,
+        "low_stock": low_stock,
+        "expiring_users": expiring_soon,
+    }
+
+
+def format_offline_ai_summary(snap: dict[str, Any], question: str = "") -> str:
+    q = (question or "").lower()
+    lines = [f"📊 Báo cáo nhanh · {snap['company_name']} ({snap['company_code']})"]
+    if any(k in q for k in ("show", "lịch")):
+        lines.append(f"\n🎬 Show đang mở ({len(snap['open_shows'])}):")
+        if snap["open_shows"]:
+            for s in snap["open_shows"]:
+                lines.append(f"- {s['code']}: {s['title']} ({s['status']}) — {s['start_at'] or 'Chưa đặt giờ'}")
+        else:
+            lines.append("- Hiện không có show nào đang mở.")
+    elif any(k in q for k in ("hỏng", "sửa", "repair", "lỗi")):
+        lines.append(f"\n🛠 Máy đang báo hỏng / sửa chữa ({len(snap['open_repairs'])}):")
+        if snap["open_repairs"]:
+            for r in snap["open_repairs"]:
+                lines.append(f"- {r['code']}: {r['item_name'] or 'Thiết bị'} ({r['status']}) — {r['description'] or ''}")
+        else:
+            lines.append("- Không có thiết bị nào đang hỏng.")
+    elif any(k in q for k in ("tài khoản", "user", "hết hạn", "khóa")):
+        lines.append(f"\n👤 Tài khoản sắp hết hạn / đã hết hạn ({len(snap['expiring_users'])}):")
+        if snap["expiring_users"]:
+            for u in snap["expiring_users"]:
+                st = "Đang khóa" if not u["active"] else f"Còn ~{u['hours_left']} giờ"
+                lines.append(f"- {u['full_name']} ({u['username']}): {st}")
+        else:
+            lines.append("- Tất cả tài khoản đều còn hạn dài.")
+    else:
+        lines.append(f"• Thiết bị: {snap['items_count']} mã | Tổng: {snap['stock_total']} | Khả dụng: {snap['stock_avail']} | Đang đi show: {snap['stock_out']} | Hỏng: {snap['stock_broken']}")
+        lines.append(f"• Show đang mở: {len(snap['open_shows'])} | Sửa chữa mở: {len(snap['open_repairs'])} | Mua sắm chờ: {snap['pending_purchases']} | Cảnh báo mở: {len(snap['open_alerts'])}")
+        if snap["low_stock"]:
+            lines.append("\n⚠️ Thiết bị dưới định mức:")
+            for l in snap["low_stock"][:5]:
+                lines.append(f"- {l['name']} ({l['wname']}): {l['qty_avail']}/{l['min_stock']}")
+        if snap["expiring_users"]:
+            lines.append("\n⏳ Tài khoản cần chú ý gia hạn:")
+            for u in snap["expiring_users"][:5]:
+                lines.append(f"- {u['full_name']} ({u['username']}): {'Đã khóa' if not u['active'] else str(u['hours_left']) + 'h còn lại'}")
+    lines.append("\n💡 Mẹo: Cài AI API Key (Gemini miễn phí) trong Cài đặt → Telegram & Trợ lý AI để chat hỏi đáp tự nhiên hơn.")
+    return "\n".join(lines)
+
+
+def ask_company_ai(company_id: int, question: str) -> tuple[str, str]:
+    """Ask AI model strictly scoped to company_id's snapshot. Returns (answer, provider_used)."""
+    with _db_lock:
+        conn = get_conn()
+        co = conn.execute("SELECT * FROM companies WHERE id=?", (company_id,)).fetchone()
+        snap = build_company_snapshot(conn, company_id)
+        conn.close()
+    if not co:
+        return "Không tìm thấy dữ liệu công ty.", "none"
+
+    provider = (co["ai_provider"] or "gemini").strip().lower()
+    api_key = (co["ai_api_key"] or "").strip()
+    model = (co["ai_model"] or "gemini-2.0-flash").strip()
+    custom_sys = (co["ai_system_prompt"] or "").strip()
+
+    if not api_key or provider == "none":
+        return format_offline_ai_summary(snap, question), "offline-data-bot"
+
+    system_prompt = (
+        f"Bạn là Trợ lý AI nội bộ của công ty '{co['name']}' (mã: {co['code']}). "
+        f"CHỈ trả lời dựa trên dữ liệu thực tế của công ty này bên dưới, tuyệt đối không bịa số liệu. "
+        f"Trả lời ngắn gọn, rõ ràng, thân thiện bằng tiếng Việt.\n"
+        f"{custom_sys}\n\n"
+        f"DỮ LIỆU HIỆN TẠI:\n{json.dumps(snap, ensure_ascii=False)}"
+    )
+
+    if provider == "gemini":
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
+        payload = json.dumps({
+            "contents": [{"role": "user", "parts": [{"text": f"{system_prompt}\n\nCâu hỏi: {question}"}]}]
+        }).encode("utf-8")
+        req = urllib.request.Request(url, data=payload, headers={"Content-Type": "application/json"}, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=20) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+                ans = data["candidates"][0]["content"]["parts"][0]["text"]
+                return ans.strip(), f"gemini:{model}"
+        except Exception as e:
+            return format_offline_ai_summary(snap, question) + f"\n\n(Lưu ý: không gọi được Gemini API: {e})", "offline-fallback"
+
+    if provider == "openai":
+        url = "https://api.openai.com/v1/chat/completions"
+        payload = json.dumps({
+            "model": model or "gpt-4o-mini",
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": question},
+            ],
+        }).encode("utf-8")
+        req = urllib.request.Request(
+            url,
+            data=payload,
+            headers={"Content-Type": "application/json", "Authorization": f"Bearer {api_key}"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=20) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+                ans = data["choices"][0]["message"]["content"]
+                return ans.strip(), f"openai:{model}"
+        except Exception as e:
+            return format_offline_ai_summary(snap, question) + f"\n\n(Lưu ý: không gọi được OpenAI API: {e})", "offline-fallback"
+
+    return format_offline_ai_summary(snap, question), "offline-data-bot"
+
+
+# ---------------------------------------------------------------------------
+# Code sequence, audit, stock helpers (strictly company-scoped)
+# ---------------------------------------------------------------------------
+def next_code(conn: sqlite3.Connection, company_id: int, prefix: str) -> str:
+    ym = now_utc().astimezone(VN_TZ).strftime("%y%m")
+    key = f"{prefix}-{ym}"
+    row = conn.execute("SELECT val FROM seqs WHERE company_id=? AND name=?", (company_id, key)).fetchone()
+    val = (row["val"] + 1) if row else 1
+    conn.execute("INSERT OR REPLACE INTO seqs(company_id, name, val) VALUES(?, ?, ?)", (company_id, key, val))
+    return f"{prefix}-{ym}-{val:03d}"
+
+
+def write_audit(conn: sqlite3.Connection, company_id: int, user: Optional[dict], action: str, entity: str, entity_id: int = 0, detail: str = "") -> None:
+    uid = user["id"] if user else 0
+    uname = (user.get("full_name") or user.get("username")) if user else "Hệ thống"
+    conn.execute(
+        "INSERT INTO audit(company_id, user_id, user_name, action, entity, entity_id, detail, created_at) VALUES(?,?,?,?,?,?,?,?)",
+        (company_id, uid, uname, action, entity, int(entity_id or 0), detail, fmt_dt()),
+    )
+
+
+def ensure_stock_row(conn: sqlite3.Connection, company_id: int, item_id: int, warehouse_id: int) -> sqlite3.Row:
+    row = conn.execute("SELECT * FROM stock WHERE company_id=? AND item_id=? AND warehouse_id=?", (company_id, item_id, warehouse_id)).fetchone()
+    if not row:
+        conn.execute(
+            "INSERT INTO stock(company_id, item_id, warehouse_id, qty_total, qty_avail, qty_out, qty_broken) VALUES(?,?,?,?,?,?,?)",
+            (company_id, item_id, warehouse_id, 0, 0, 0, 0),
+        )
+        row = conn.execute("SELECT * FROM stock WHERE company_id=? AND item_id=? AND warehouse_id=?", (company_id, item_id, warehouse_id)).fetchone()
+    return row
+
+
+def serialize_user(row: sqlite3.Row | dict) -> dict[str, Any]:
+    d = dict(row)
+    d.pop("pin", None)
+    rem = remaining_seconds(d.get("expires_at") or "")
+    d["remaining_seconds"] = rem
+    d["is_expired"] = bool(rem is not None and rem <= 0)
+    return d
+
+
+# ---------------------------------------------------------------------------
+# Automatic expiration lock/unlock + Telegram warning worker
+# ---------------------------------------------------------------------------
+def enforce_expirations(conn: sqlite3.Connection) -> list[tuple[int, str]]:
+    """Lock expired accounts and queue Telegram notifications."""
+    tg_events: list[tuple[int, str]] = []
+    now = now_utc()
+    rows = conn.execute(
+        "SELECT id, company_id, username, full_name, role, active, auto_lock, expires_at, exp_notified FROM users WHERE active=1 AND auto_lock=1 AND expires_at != ''"
+    ).fetchall()
+    for r in rows:
+        if r["role"] == "director":
+            continue
+        exp = parse_iso(r["expires_at"])
+        if not exp:
+            continue
+        sec_left = int((exp - now).total_seconds())
+        if sec_left <= 0:
+            conn.execute("UPDATE users SET active=0, locked_reason='expired' WHERE id=?", (r["id"],))
+            conn.execute("DELETE FROM sessions WHERE user_id=?", (r["id"],))
+            write_audit(conn, r["company_id"], None, "auto_lock", "users", r["id"], f"Tự động khóa tài khoản '{r['username']}' do hết hạn sử dụng")
+            tg_events.append((r["company_id"], f"🔒 Tài khoản '{r['full_name']}' ({r['username']}) đã hết hạn và bị TỰ ĐỘNG KHÓA."))
+        elif sec_left <= 86400 and not r["exp_notified"]:
+            conn.execute("UPDATE users SET exp_notified=1 WHERE id=?", (r["id"],))
+            hrs = max(1, round(sec_left / 3600))
+            tg_events.append((r["company_id"], f"⏳ Cảnh báo: Tài khoản '{r['full_name']}' ({r['username']}) sẽ hết hạn sau khoảng {hrs} giờ."))
+    conn.execute("DELETE FROM sessions WHERE expires_at < ?", (fmt_iso(now),))
+    return tg_events
+
+
+def _expiration_worker() -> None:
+    while True:
+        time.sleep(30)
+        try:
+            with _db_lock:
+                conn = get_conn()
+                events = enforce_expirations(conn)
+                if events:
+                    conn.commit()
+                conn.close()
+            for cid, msg in events:
+                notify_company_telegram(cid, "director", msg)
+        except Exception:
+            pass
+
+
+# ---------------------------------------------------------------------------
+# App setup
+# ---------------------------------------------------------------------------
+app = FastAPI(title="G7 Manager v3 Multi-Tenant", docs_url=None, redoc_url=None)
+
+
+@app.on_event("startup")
+def on_startup() -> None:
+    init_db()
+    with _db_lock:
+        conn = get_conn()
+        enforce_expirations(conn)
+        conn.commit()
+        conn.close()
+    threading.Thread(target=_expiration_worker, daemon=True).start()
+
+
+# ---------------------------------------------------------------------------
+# Auth & strict RBAC dependencies
+# ---------------------------------------------------------------------------
+def get_perms(role: str) -> dict[str, str]:
+    return dict(PERMS_BY_ROLE.get(role, {}))
+
+
+def get_current_user(request: Request) -> dict[str, Any]:
+    tok = request.cookies.get(SESSION_COOKIE, "").strip()
+    if not tok:
+        raise HTTPException(status_code=401, detail="Chưa đăng nhập")
+    with _db_lock:
+        conn = get_conn()
+        events = enforce_expirations(conn)
+        if events:
+            conn.commit()
+        row = conn.execute(
+            """SELECT u.*, c.code company_code, c.name company_name, c.active company_active
+               FROM sessions s
+               JOIN users u ON u.id = s.user_id
+               JOIN companies c ON c.id = u.company_id
+               WHERE s.token = ? AND s.expires_at > ?""",
+            (tok, fmt_iso(now_utc())),
+        ).fetchone()
+        conn.close()
+    for cid, msg in events:
+        notify_company_telegram(cid, "director", msg)
+    if not row:
+        raise HTTPException(status_code=401, detail="Phiên đăng nhập đã hết hạn")
+    if not row["company_active"]:
+        raise HTTPException(status_code=403, detail="Tài khoản công ty đang tạm khóa.")
+    if not row["active"]:
+        reason = "Tài khoản đã hết hạn sử dụng và bị tự động khóa." if row["locked_reason"] == "expired" else "Tài khoản đã bị khóa bởi quản trị viên."
+        raise HTTPException(status_code=401, detail=reason)
+    return serialize_user(row)
+
+
+def require_perm(user: dict[str, Any], module: str, write: bool = False) -> None:
+    perms = get_perms(user["role"])
+    p = perms.get(module, "-")
+    if p == "-" or not p:
+        raise HTTPException(status_code=403, detail=f"Bạn không có quyền xem mục '{module}'.")
+    if write and p != "rw":
+        raise HTTPException(status_code=403, detail=f"Bạn chỉ có quyền xem, không được chỉnh sửa mục '{module}'.")
+
+
+# ---------------------------------------------------------------------------
+# Setup / Multi-Company Registration / Auth
+# ---------------------------------------------------------------------------
+@app.get("/api/health")
+def api_health():
+    return {"ok": True, "version": "3.0-multitenant"}
+
+
+@app.get("/api/setup-status")
+def api_setup_status():
+    with _db_lock:
+        conn = get_conn()
+        cnt = conn.execute("SELECT COUNT(*) FROM companies").fetchone()[0]
+        conn.close()
+    return {"needs_setup": cnt == 0}
+
+
+@app.post("/api/setup")
+@app.post("/api/register-company")
+async def api_register_company(request: Request, response: Response):
+    body = await request.json()
+    company_name = str(body.get("company_name", "")).strip()
+    company_code = clean_company_code(body.get("company_code", ""))
+    username = str(body.get("username", "")).strip()
+    full_name = str(body.get("full_name", "")).strip() or "Giám đốc"
+    pin = str(body.get("pin", "")).strip()
+    phone = str(body.get("phone", "")).strip()
+    if not company_name:
+        raise HTTPException(400, "Vui lòng nhập tên công ty.")
+    if not company_code:
+        # Auto-generate short code from company name
+        slug = re.sub(r"[^A-Za-z0-9]", "", company_name.upper())[:6] or "CTY"
+        company_code = f"{slug}{secrets.randbelow(90)+10}"
+    if len(username) < 3:
+        raise HTTPException(400, "Tên đăng nhập tối thiểu 3 ký tự.")
+    if len(pin) < 6:
+        raise HTTPException(400, "Mật khẩu tối thiểu 6 ký tự.")
+    with _db_lock:
+        conn = get_conn()
+        try:
+            c_cur = conn.execute(
+                "INSERT INTO companies(code, name, phone, active, created_at) VALUES(?,?,?,1,?)",
+                (company_code, company_name, phone, fmt_dt()),
+            )
+            cid = c_cur.lastrowid
+        except sqlite3.IntegrityError:
+            conn.close()
+            raise HTTPException(400, f"Mã công ty '{company_code}' đã tồn tại. Vui lòng chọn mã khác.")
+        seed_company_defaults(conn, cid, company_name, phone)
+        u_cur = conn.execute(
+            "INSERT INTO users(company_id, username, full_name, role, phone, pin, active, created_at, duration_days, expires_at, auto_lock) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+            (cid, username, full_name, "director", phone, hash_pin(pin), 1, fmt_dt(), 0, "", 0),
+        )
+        uid = u_cur.lastrowid
+        tok = secrets.token_urlsafe(32)
+        exp = fmt_iso(now_utc() + timedelta(days=SESSION_TTL_DAYS))
+        ua = request.headers.get("user-agent", "")[:120]
+        conn.execute("INSERT INTO sessions(token, user_id, company_id, expires_at, device_info) VALUES(?,?,?,?,?)", (tok, uid, cid, exp, ua))
+        write_audit(conn, cid, {"id": uid, "username": username, "full_name": full_name}, "register_company", "companies", cid, f"Đăng ký công ty {company_name} ({company_code})")
+        conn.commit()
+        conn.close()
+    response.set_cookie(SESSION_COOKIE, tok, httponly=True, samesite="lax", max_age=SESSION_TTL_DAYS * 86400, path="/")
+    return {"ok": True, "company_code": company_code, "company_name": company_name}
+
+
+@app.post("/api/login")
+async def api_login(request: Request, response: Response):
+    body = await request.json()
+    company_code = clean_company_code(body.get("company_code", ""))
+    username = str(body.get("username", "")).strip()
+    pin = str(body.get("pin", "")).strip()
+    if not username or not pin:
+        raise HTTPException(400, "Vui lòng nhập tên đăng nhập và mật khẩu.")
+    with _db_lock:
+        conn = get_conn()
+        events = enforce_expirations(conn)
+        if events:
+            conn.commit()
+        if company_code:
+            rows = conn.execute(
+                """SELECT u.*, c.code company_code, c.name company_name, c.active company_active
+                   FROM users u JOIN companies c ON c.id=u.company_id
+                   WHERE upper(c.code)=? AND lower(u.username)=lower(?)""",
+                (company_code, username),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                """SELECT u.*, c.code company_code, c.name company_name, c.active company_active
+                   FROM users u JOIN companies c ON c.id=u.company_id
+                   WHERE lower(u.username)=lower(?)""",
+                (username,),
+            ).fetchall()
+        if len(rows) > 1:
+            conn.close()
+            raise HTTPException(400, "Có nhiều công ty cùng dùng tên đăng nhập này. Vui lòng nhập thêm Mã công ty.")
+        row = rows[0] if rows else None
+        if not row or not verify_pin(pin, row["pin"]):
+            conn.close()
+            raise HTTPException(401, "Sai mã công ty, tên đăng nhập hoặc mật khẩu.")
+        if not row["company_active"]:
+            conn.close()
+            raise HTTPException(403, "Công ty này đang bị tạm khóa.")
+        if not row["active"]:
+            msg = "Tài khoản đã hết hạn sử dụng và bị tự động khóa. Liên hệ Admin công ty để gia hạn." if row["locked_reason"] == "expired" else "Tài khoản đã bị khóa. Liên hệ Admin để mở khóa."
+            conn.close()
+            raise HTTPException(403, msg)
+        tok = secrets.token_urlsafe(32)
+        exp = fmt_iso(now_utc() + timedelta(days=SESSION_TTL_DAYS))
+        ua = request.headers.get("user-agent", "")[:120]
+        conn.execute("INSERT INTO sessions(token, user_id, company_id, expires_at, device_info) VALUES(?,?,?,?,?)", (tok, row["id"], row["company_id"], exp, ua))
+        conn.execute("UPDATE users SET last_login_at=? WHERE id=?", (fmt_dt(), row["id"]))
+        write_audit(conn, row["company_id"], dict(row), "login", "users", row["id"], f"Đăng nhập từ thiết bị: {ua[:60]}")
+        conn.commit()
+        u = serialize_user(row)
+        conn.close()
+    for cid, msg in events:
+        notify_company_telegram(cid, "director", msg)
+    response.set_cookie(SESSION_COOKIE, tok, httponly=True, samesite="lax", max_age=SESSION_TTL_DAYS * 86400, path="/")
+    return {"ok": True, "user": u}
+
+
+@app.post("/api/logout")
+def api_logout(request: Request, response: Response):
+    tok = request.cookies.get(SESSION_COOKIE, "").strip()
+    if tok:
+        with _db_lock:
+            conn = get_conn()
+            conn.execute("DELETE FROM sessions WHERE token=?", (tok,))
+            conn.commit()
+            conn.close()
+    response.delete_cookie(SESSION_COOKIE, path="/")
+    return {"ok": True}
+
+
+# ---------------------------------------------------------------------------
+# Meta & Lookups (STRICT company_id isolation)
+# ---------------------------------------------------------------------------
+@app.get("/api/meta")
+def api_meta(user: dict = Depends(get_current_user)):
+    perms = get_perms(user["role"])
+    allowed_modules = [m for m in MODULES if perms.get(m["key"], "-") != "-"]
+    allowed_entities = [e for e in ENTITIES if perms.get(e["module"], "-") != "-"]
+    return {
+        "user": user,
+        "company": {"id": user["company_id"], "code": user["company_code"], "name": user["company_name"]},
+        "perms": perms,
+        "modules": allowed_modules,
+        "entities": allowed_entities,
+        "roles": ROLES,
+    }
+
+
+@app.get("/api/lookups")
+def api_lookups(user: dict = Depends(get_current_user)):
+    cid = user["company_id"]
+    with _db_lock:
+        conn = get_conn()
+        items = rows_to_list(conn.execute("SELECT id, code, name, abbr, category_id, unit, kind, min_stock, active FROM items WHERE company_id=? ORDER BY name", (cid,)).fetchall())
+        warehouses = rows_to_list(conn.execute("SELECT id, code, name, address, keeper_id, active FROM warehouses WHERE company_id=? ORDER BY name", (cid,)).fetchall())
+        users = rows_to_list(conn.execute("SELECT id, username, full_name, role, active FROM users WHERE company_id=? ORDER BY full_name, username", (cid,)).fetchall())
+        categories = rows_to_list(conn.execute("SELECT id, code, name, kind FROM categories WHERE company_id=? ORDER BY name", (cid,)).fetchall())
+        shows = rows_to_list(conn.execute("SELECT id, code, title, customer, status, start_at FROM shows WHERE company_id=? ORDER BY id DESC LIMIT 100", (cid,)).fetchall())
+        settings = {r["key"]: r["value"] for r in conn.execute("SELECT key, value FROM settings WHERE company_id=?", (cid,)).fetchall()}
+        conn.close()
+    return {"items": items, "warehouses": warehouses, "users": users, "categories": categories, "shows": shows, "settings": settings}
+
+
+# ---------------------------------------------------------------------------
+# Dashboard (STRICT company_id isolation)
+# ---------------------------------------------------------------------------
+@app.get("/api/dashboard")
+def api_dashboard(user: dict = Depends(get_current_user)):
+    cid = user["company_id"]
+    with _db_lock:
+        conn = get_conn()
+        items_cnt = conn.execute("SELECT COUNT(*) FROM items WHERE company_id=? AND active=1", (cid,)).fetchone()[0]
+        sums = conn.execute("SELECT COALESCE(SUM(qty_total),0) t, COALESCE(SUM(qty_avail),0) a, COALESCE(SUM(qty_out),0) o, COALESCE(SUM(qty_broken),0) b FROM stock WHERE company_id=?", (cid,)).fetchone()
+        alerts_cnt = conn.execute("SELECT COUNT(*) FROM alerts WHERE company_id=? AND status='open'", (cid,)).fetchone()[0]
+        open_shows = conn.execute("SELECT COUNT(*) FROM shows WHERE company_id=? AND status NOT IN ('returned','cancelled')", (cid,)).fetchone()[0]
+        open_repairs = conn.execute("SELECT COUNT(*) FROM repairs WHERE company_id=? AND status NOT IN ('verified','unrepairable')", (cid,)).fetchone()[0]
+        pending_purchases = conn.execute("SELECT COUNT(*) FROM purchases WHERE company_id=? AND status NOT IN ('received','rejected')", (cid,)).fetchone()[0]
+        upcoming = rows_to_list(conn.execute(
+            """SELECT s.*, COALESCE(u.full_name, u.username, '') owner_name,
+               (SELECT COUNT(*) FROM show_items si WHERE si.show_id=s.id AND si.company_id=?) item_count
+               FROM shows s LEFT JOIN users u ON u.id=s.owner_id AND u.company_id=?
+               WHERE s.company_id=? AND s.status NOT IN ('returned','cancelled')
+               ORDER BY s.start_at ASC, s.id DESC LIMIT 8""",
+            (cid, cid, cid),
+        ).fetchall())
+        alerts = rows_to_list(conn.execute("SELECT * FROM alerts WHERE company_id=? AND status='open' ORDER BY id DESC LIMIT 8", (cid,)).fetchall())
+        warehouses = rows_to_list(conn.execute(
+            """SELECT w.id, w.name, COALESCE(SUM(st.qty_total),0) total, COALESCE(SUM(st.qty_avail),0) avail
+               FROM warehouses w LEFT JOIN stock st ON st.warehouse_id=w.id AND st.company_id=?
+               WHERE w.company_id=? GROUP BY w.id ORDER BY w.name""",
+            (cid, cid),
+        ).fetchall())
+        out_now = rows_to_list(conn.execute(
+            """SELECT i.name item_name, w.name warehouse_name, st.qty_out
+               FROM stock st JOIN items i ON i.id=st.item_id JOIN warehouses w ON w.id=st.warehouse_id
+               WHERE st.company_id=? AND st.qty_out > 0 ORDER BY st.qty_out DESC LIMIT 10""",
+            (cid,),
+        ).fetchall())
+        repairs = rows_to_list(conn.execute(
+            """SELECT r.*, i.name item_name FROM repairs r LEFT JOIN items i ON i.id=r.item_id
+               WHERE r.company_id=? AND r.status NOT IN ('verified','unrepairable') ORDER BY r.id DESC LIMIT 8""",
+            (cid,),
+        ).fetchall())
+        conn.close()
+    return {
+        "kpi": {
+            "items": items_cnt, "total": sums["t"], "avail": sums["a"], "out": sums["o"], "broken": sums["b"],
+            "alerts": alerts_cnt, "open_shows": open_shows, "open_repairs": open_repairs, "pending_purchases": pending_purchases,
+        },
+        "upcoming": upcoming, "alerts": alerts, "warehouses": warehouses, "out_now": out_now, "repairs": repairs,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Generic Entity CRUD Engine (STRICT company_id isolation)
+# ---------------------------------------------------------------------------
+@app.get("/api/e/{ent_name}")
+def api_entity_list(ent_name: str, q: str = "", page: int = Query(1, ge=1), size: int = Query(50, ge=1, le=500), user: dict = Depends(get_current_user)):
+    ent = ENTITY_MAP.get(ent_name)
+    if not ent:
+        raise HTTPException(404, f"Không tìm thấy bảng {ent_name}")
+    require_perm(user, ent["module"], write=False)
+    cid = user["company_id"]
+    allowed_cols = [f["name"] for f in ent.get("fields", [])]
+    with _db_lock:
+        conn = get_conn()
+        where = " WHERE company_id=?"
+        params: list[Any] = [cid]
+        if q.strip():
+            like = f"%{q.strip()}%"
+            search_cols = [c for c in allowed_cols if c not in ("pin",)]
+            if search_cols:
+                where += " AND (" + " OR ".join([f"CAST({c} AS TEXT) LIKE ?" for c in search_cols]) + ")"
+                params.extend([like] * len(search_cols))
+        total = conn.execute(f"SELECT COUNT(*) FROM {ent_name}{where}", params).fetchone()[0]
+        offset = (page - 1) * size
+        rows = conn.execute(f"SELECT * FROM {ent_name}{where} ORDER BY id DESC LIMIT ? OFFSET ?", params + [size, offset]).fetchall()
+        conn.close()
+    out_rows = [serialize_user(r) for r in rows] if ent_name == "users" else rows_to_list(rows)
+    return {"rows": out_rows, "total": total, "page": page, "pages": max(1, (total + size - 1) // size)}
+
+
+@app.post("/api/e/{ent_name}")
+async def api_entity_create(ent_name: str, request: Request, user: dict = Depends(get_current_user)):
+    ent = ENTITY_MAP.get(ent_name)
+    if not ent or ent.get("noWrite"):
+        raise HTTPException(404, f"Không thể thêm vào bảng {ent_name}")
+    require_perm(user, ent["module"], write=True)
+    cid = user["company_id"]
+    body = await request.json()
+    with _db_lock:
+        conn = get_conn()
+        if ent_name == "users":
+            username = str(body.get("username", "")).strip()
+            pin = str(body.get("pin", "")).strip()
+            if not username or len(pin) < 6:
+                conn.close()
+                raise HTTPException(400, "Vui lòng nhập tên đăng nhập và mật khẩu tối thiểu 6 ký tự.")
+            role = str(body.get("role", "staff")).strip() or "staff"
+            full_name = str(body.get("full_name", "")).strip() or username
+            phone = str(body.get("phone", "")).strip()
+            active = int(body.get("active", 1) or 0)
+            duration_days = max(0, int(body.get("duration_days", 0) or 0))
+            auto_lock = 1 if int(body.get("auto_lock", 1) or 0) else 0
+            expires_at = fmt_iso(now_utc() + timedelta(days=duration_days)) if (role != "director" and duration_days > 0) else ""
+            try:
+                cur = conn.execute(
+                    """INSERT INTO users(company_id, username, full_name, role, phone, pin, active, created_at, duration_days, expires_at, auto_lock, locked_reason)
+                       VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    (cid, username, full_name, role, phone, hash_pin(pin), active, fmt_dt(), duration_days, expires_at, auto_lock, ""),
+                )
+            except sqlite3.IntegrityError:
+                conn.close()
+                raise HTTPException(400, f"Tên đăng nhập '{username}' đã tồn tại trong công ty bạn.")
+            nid = cur.lastrowid
+            write_audit(conn, cid, user, "create", "users", nid, f"Tạo tài khoản {username} ({role}), {duration_days} ngày")
+            row = conn.execute("SELECT * FROM users WHERE id=? AND company_id=?", (nid, cid)).fetchone()
+            conn.commit()
+            conn.close()
+            notify_company_telegram(cid, "director", f"👤 Admin vừa tạo tài khoản mới: {full_name} ({username}) · Vai trò: {role} · Thời hạn: {duration_days or 'Vĩnh viễn'} ngày.")
+            return serialize_user(row)
+
+        if ent_name == "items":
+            name = str(body.get("name", "")).strip()
+            if not name:
+                conn.close()
+                raise HTTPException(400, "Vui lòng nhập tên thiết bị / sản phẩm.")
+            code = str(body.get("code", "")).strip()
+            if not code:
+                cnt = conn.execute("SELECT COUNT(*)+1 FROM items WHERE company_id=?", (cid,)).fetchone()[0]
+                code = f"VT-{cnt:03d}"
+            cur = conn.execute(
+                """INSERT INTO items(company_id, code, name, abbr, category_id, unit, kind, min_stock, serial_tracked, note, photo, active, created_at)
+                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (cid, code, name, str(body.get("abbr", "")).strip(), int(body.get("category_id", 0) or 0),
+                 str(body.get("unit", "cái")).strip() or "cái", str(body.get("kind", "device")).strip() or "device",
+                 int(body.get("min_stock", 0) or 0), int(body.get("serial_tracked", 0) or 0),
+                 str(body.get("note", "")).strip(), str(body.get("photo", "")).strip(),
+                 int(body.get("active", 1) if body.get("active", "") != "" else 1), fmt_dt()),
+            )
+            nid = cur.lastrowid
+            write_audit(conn, cid, user, "create", "items", nid, f"Thêm sản phẩm {code} - {name}")
+            row = dict(conn.execute("SELECT * FROM items WHERE id=? AND company_id=?", (nid, cid)).fetchone())
+            conn.commit()
+            conn.close()
+            return row
+
+        fields = [f["name"] for f in ent.get("fields", []) if f["name"] in body and f["name"] != "id"]
+        vals = []
+        for f in fields:
+            fd = next((x for x in ent["fields"] if x["name"] == f), {})
+            v = body[f]
+            if fd.get("type") in ("num", "money", "bool", "ref"):
+                v = int(float(v)) if v not in ("", None) else 0
+            vals.append(v)
+        cols_sql = "company_id," + ",".join(fields)
+        ph_sql = "?," + ",".join(["?"] * len(fields))
+        cur = conn.execute(f"INSERT INTO {ent_name}({cols_sql}) VALUES({ph_sql})", [cid] + vals)
+        nid = cur.lastrowid
+        write_audit(conn, cid, user, "create", ent_name, nid, f"Thêm mới {ent_name} #{nid}")
+        row = dict(conn.execute(f"SELECT * FROM {ent_name} WHERE id=? AND company_id=?", (nid, cid)).fetchone())
+        conn.commit()
+        conn.close()
+        return row
+
+
+@app.put("/api/e/{ent_name}")
+@app.put("/api/e/{ent_name}/{item_id}")
+async def api_entity_update(ent_name: str, request: Request, item_id: Optional[int] = None, user: dict = Depends(get_current_user)):
+    ent = ENTITY_MAP.get(ent_name)
+    if not ent or ent.get("noWrite"):
+        raise HTTPException(404, f"Không thể cập nhật bảng {ent_name}")
+    require_perm(user, ent["module"], write=True)
+    cid = user["company_id"]
+    body = await request.json()
+    rid = int(item_id or body.get("id") or 0)
+    if not rid:
+        raise HTTPException(400, "Thiếu ID bản ghi.")
+    with _db_lock:
+        conn = get_conn()
+        old = conn.execute(f"SELECT * FROM {ent_name} WHERE id=? AND company_id=?", (rid, cid)).fetchone()
+        if not old:
+            conn.close()
+            raise HTTPException(404, "Không tìm thấy bản ghi trong công ty bạn.")
+        if ent_name == "users":
+            updates: dict[str, Any] = {}
+            for k in ("username", "full_name", "role", "phone"):
+                if k in body:
+                    updates[k] = str(body[k]).strip()
+            if "active" in body:
+                updates["active"] = 1 if int(body["active"] or 0) else 0
+                if updates["active"] == 1:
+                    updates["locked_reason"] = ""
+            if "auto_lock" in body:
+                updates["auto_lock"] = 1 if int(body["auto_lock"] or 0) else 0
+            if body.get("pin"):
+                new_pin = str(body["pin"]).strip()
+                if len(new_pin) < 6:
+                    conn.close()
+                    raise HTTPException(400, "Mật khẩu mới phải từ 6 ký tự trở lên.")
+                updates["pin"] = hash_pin(new_pin)
+            if "duration_days" in body:
+                days = max(0, int(body.get("duration_days") or 0))
+                updates["duration_days"] = days
+                updates["exp_notified"] = 0
+                eff_role = updates.get("role", old["role"])
+                updates["expires_at"] = "" if (eff_role == "director" or days == 0) else fmt_iso(now_utc() + timedelta(days=days))
+            if updates:
+                set_sql = ",".join([f"{k}=?" for k in updates.keys()])
+                conn.execute(f"UPDATE users SET {set_sql} WHERE id=? AND company_id=?", list(updates.values()) + [rid, cid])
+            if updates.get("active") == 0:
+                conn.execute("DELETE FROM sessions WHERE user_id=? AND company_id=?", (rid, cid))
+            write_audit(conn, cid, user, "update", "users", rid, f"Cập nhật tài khoản {old['username']}")
+            row = conn.execute("SELECT * FROM users WHERE id=? AND company_id=?", (rid, cid)).fetchone()
+            conn.commit()
+            conn.close()
+            return serialize_user(row)
+        if ent_name == "alerts" and "status" in body:
+            resolved_at = fmt_dt() if body["status"] == "resolved" else ""
+            conn.execute("UPDATE alerts SET status=?, resolved_at=? WHERE id=? AND company_id=?", (body["status"], resolved_at, rid, cid))
+            row = dict(conn.execute("SELECT * FROM alerts WHERE id=? AND company_id=?", (rid, cid)).fetchone())
+            conn.commit()
+            conn.close()
+            return row
+        fields = [f["name"] for f in ent.get("fields", []) if f["name"] in body and f["name"] != "id"]
+        if fields:
+            vals = []
+            for f in fields:
+                fd = next((x for x in ent["fields"] if x["name"] == f), {})
+                v = body[f]
+                if fd.get("type") in ("num", "money", "bool", "ref"):
+                    v = int(float(v)) if v not in ("", None) else 0
+                vals.append(v)
+            set_sql = ",".join([f"{f}=?" for f in fields])
+            conn.execute(f"UPDATE {ent_name} SET {set_sql} WHERE id=? AND company_id=?", vals + [rid, cid])
+            write_audit(conn, cid, user, "update", ent_name, rid, f"Cập nhật {ent_name} #{rid}")
+        row = dict(conn.execute(f"SELECT * FROM {ent_name} WHERE id=? AND company_id=?", (rid, cid)).fetchone())
+        conn.commit()
+        conn.close()
+        return row
+
+
+@app.delete("/api/e/{ent_name}/{item_id}")
+def api_entity_delete(ent_name: str, item_id: int, user: dict = Depends(get_current_user)):
+    ent = ENTITY_MAP.get(ent_name)
+    if not ent or ent.get("noDel") or ent.get("noWrite"):
+        raise HTTPException(404, f"Không thể xoá từ bảng {ent_name}")
+    require_perm(user, ent["module"], write=True)
+    cid = user["company_id"]
+    if ent_name == "users" and item_id == user["id"]:
+        raise HTTPException(400, "Bạn không thể tự xoá chính tài khoản đang đăng nhập.")
+    with _db_lock:
+        conn = get_conn()
+        conn.execute(f"DELETE FROM {ent_name} WHERE id=? AND company_id=?", (item_id, cid))
+        if ent_name == "users":
+            conn.execute("DELETE FROM sessions WHERE user_id=? AND company_id=?", (item_id, cid))
+        write_audit(conn, cid, user, "delete", ent_name, item_id, f"Xoá {ent_name} #{item_id}")
+        conn.commit()
+        conn.close()
+    return {"ok": True}
+
+
+# ---------------------------------------------------------------------------
+# User Extend / Lock (company-scoped + Telegram alert)
+# ---------------------------------------------------------------------------
+@app.post("/api/users/{user_id}/extend")
+async def api_user_extend(user_id: int, request: Request, user: dict = Depends(get_current_user)):
+    require_perm(user, "users", write=True)
+    cid = user["company_id"]
+    body = await request.json()
+    days = int(body.get("days", 30) or 0)
+    with _db_lock:
+        conn = get_conn()
+        row = conn.execute("SELECT * FROM users WHERE id=? AND company_id=?", (user_id, cid)).fetchone()
+        if not row:
+            conn.close()
+            raise HTTPException(404, "Không tìm thấy tài khoản trong công ty bạn.")
+        if days == 0:
+            conn.execute("UPDATE users SET duration_days=0, expires_at='', active=1, locked_reason='', exp_notified=0 WHERE id=? AND company_id=?", (user_id, cid))
+            msg = f"Chuyển tài khoản '{row['username']}' sang không giới hạn thời hạn."
+        else:
+            cur_exp = parse_iso(row["expires_at"]) if row["expires_at"] else None
+            base = cur_exp if (cur_exp and cur_exp > now_utc()) else now_utc()
+            new_exp = fmt_iso(base + timedelta(days=days))
+            new_days = max(0, int(row["duration_days"] or 0)) + days if (cur_exp and cur_exp > now_utc()) else days
+            conn.execute("UPDATE users SET duration_days=?, expires_at=?, active=1, locked_reason='', auto_lock=1, exp_notified=0 WHERE id=? AND company_id=?", (new_days, new_exp, user_id, cid))
+            msg = f"Gia hạn tài khoản '{row['username']}' thêm {days} ngày (hết hạn: {new_exp})."
+        write_audit(conn, cid, user, "extend_user", "users", user_id, msg)
+        updated = serialize_user(conn.execute("SELECT * FROM users WHERE id=? AND company_id=?", (user_id, cid)).fetchone())
+        conn.commit()
+        conn.close()
+    notify_company_telegram(cid, "director", f"⏱ {msg}")
+    return updated
+
+
+@app.post("/api/users/{user_id}/toggle-lock")
+async def api_user_toggle_lock(user_id: int, user: dict = Depends(get_current_user)):
+    require_perm(user, "users", write=True)
+    cid = user["company_id"]
+    if user_id == user["id"]:
+        raise HTTPException(400, "Không thể tự khóa tài khoản đang đăng nhập.")
+    with _db_lock:
+        conn = get_conn()
+        row = conn.execute("SELECT * FROM users WHERE id=? AND company_id=?", (user_id, cid)).fetchone()
+        if not row:
+            conn.close()
+            raise HTTPException(404, "Không tìm thấy tài khoản trong công ty bạn.")
+        new_active = 0 if row["active"] else 1
+        if new_active == 1 and row["expires_at"]:
+            exp = parse_iso(row["expires_at"])
+            if exp and exp <= now_utc():
+                conn.execute("UPDATE users SET active=1, locked_reason='', expires_at=?, duration_days=1, exp_notified=0 WHERE id=? AND company_id=?",
+                             (fmt_iso(now_utc() + timedelta(days=1)), user_id, cid))
+            else:
+                conn.execute("UPDATE users SET active=1, locked_reason='' WHERE id=? AND company_id=?", (user_id, cid))
+        else:
+            conn.execute("UPDATE users SET active=?, locked_reason=? WHERE id=? AND company_id=?", (new_active, "manual" if new_active == 0 else "", user_id, cid))
+            if new_active == 0:
+                conn.execute("DELETE FROM sessions WHERE user_id=? AND company_id=?", (user_id, cid))
+        detail = f"{'Mở khóa' if new_active else 'Khóa'} tài khoản {row['username']}"
+        write_audit(conn, cid, user, "toggle_lock", "users", user_id, detail)
+        updated = serialize_user(conn.execute("SELECT * FROM users WHERE id=? AND company_id=?", (user_id, cid)).fetchone())
+        conn.commit()
+        conn.close()
+    notify_company_telegram(cid, "director", f"{'🔓' if new_active else '🔒'} {detail}.")
+    return updated
+
+
+# ---------------------------------------------------------------------------
+# QR Code & Company-scoped Lookup
+# ---------------------------------------------------------------------------
+@app.get("/api/qr")
+def api_qr(text: str = Query(..., min_length=1, max_length=500)):
+    if HAS_QRCODE:
+        qr = qrcode.QRCode(version=1, error_correction=qrcode.constants.ERROR_CORRECT_M, box_size=8, border=2)
+        qr.add_data(text)
+        qr.make(fit=True)
+        img = qr.make_image(fill_color="#0b1526", back_color="white")
+        buf = io.BytesIO()
+        img.save(buf, format="PNG")
+        buf.seek(0)
+        return StreamingResponse(buf, media_type="image/png", headers={"Cache-Control": "public, max-age=86400"})
+    raise HTTPException(501, "Chưa cài thư viện qrcode trên máy chủ.")
+
+
+@app.get("/api/qr/lookup/{code:path}")
+def api_qr_lookup(code: str, user: dict = Depends(get_current_user)):
+    cid = user["company_id"]
+    c = code.strip()
+    if c.startswith("G7:ITEM:"):
+        c = c.replace("G7:ITEM:", "", 1).strip()
+    with _db_lock:
+        conn = get_conn()
+        row = conn.execute(
+            "SELECT * FROM items WHERE company_id=? AND (lower(code)=lower(?) OR lower(abbr)=lower(?) OR CAST(id AS TEXT)=?) LIMIT 1",
+            (cid, c, c, c),
+        ).fetchone()
+        if not row:
+            conn.close()
+            raise HTTPException(404, f"Không tìm thấy sản phẩm mã '{c}' trong công ty của bạn.")
+        st = rows_to_list(conn.execute(
+            "SELECT st.*, w.name warehouse_name FROM stock st LEFT JOIN warehouses w ON w.id=st.warehouse_id WHERE st.company_id=? AND st.item_id=?",
+            (cid, row["id"]),
+        ).fetchall())
+        conn.close()
+    return {"item": dict(row), "stock": st}
+
+
+# ---------------------------------------------------------------------------
+# Stock & Item History (STRICT company_id)
+# ---------------------------------------------------------------------------
+@app.get("/api/stock")
+def api_stock(warehouse_id: Optional[int] = None, user: dict = Depends(get_current_user)):
+    cid = user["company_id"]
+    with _db_lock:
+        conn = get_conn()
+        if warehouse_id:
+            rows = conn.execute(
+                """SELECT st.*, i.code, i.name item_name, i.abbr, i.unit, i.min_stock, w.name warehouse_name
+                   FROM stock st JOIN items i ON i.id=st.item_id JOIN warehouses w ON w.id=st.warehouse_id
+                   WHERE st.company_id=? AND st.warehouse_id=? ORDER BY i.name""",
+                (cid, warehouse_id),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                """SELECT st.*, i.code, i.name item_name, i.abbr, i.unit, i.min_stock, w.name warehouse_name
+                   FROM stock st JOIN items i ON i.id=st.item_id JOIN warehouses w ON w.id=st.warehouse_id
+                   WHERE st.company_id=? ORDER BY i.name, w.name""",
+                (cid,),
+            ).fetchall()
+        conn.close()
+    return rows_to_list(rows)
+
+
+@app.get("/api/items/{item_id}/history")
+def api_item_history(item_id: int, user: dict = Depends(get_current_user)):
+    cid = user["company_id"]
+    with _db_lock:
+        conn = get_conn()
+        item = conn.execute("SELECT * FROM items WHERE id=? AND company_id=?", (item_id, cid)).fetchone()
+        if not item:
+            conn.close()
+            raise HTTPException(404, "Không tìm thấy thiết bị trong công ty bạn.")
+        stock = rows_to_list(conn.execute("SELECT st.*, w.name warehouse_name FROM stock st LEFT JOIN warehouses w ON w.id=st.warehouse_id WHERE st.company_id=? AND st.item_id=?", (cid, item_id)).fetchall())
+        moves = rows_to_list(conn.execute("SELECT m.*, w.name warehouse_name FROM stock_moves m LEFT JOIN warehouses w ON w.id=m.warehouse_id WHERE m.company_id=? AND m.item_id=? ORDER BY m.id DESC LIMIT 100", (cid, item_id)).fetchall())
+        repairs = rows_to_list(conn.execute("SELECT * FROM repairs WHERE company_id=? AND item_id=? ORDER BY id DESC LIMIT 50", (cid, item_id)).fetchall())
+        shows = rows_to_list(conn.execute(
+            "SELECT s.id, s.code, s.title, s.start_at, s.status, si.qty FROM show_items si JOIN shows s ON s.id=si.show_id WHERE si.company_id=? AND si.item_id=? ORDER BY s.id DESC LIMIT 50",
+            (cid, item_id),
+        ).fetchall())
+        conn.close()
+    return {"item": dict(item), "stock": stock, "moves": moves, "repairs": repairs, "shows": shows}
+
+
+# ---------------------------------------------------------------------------
+# Shows, Dispatches, Handovers, Returns, Repairs, Purchases, Stocktakes
+# ---------------------------------------------------------------------------
+@app.get("/api/shows")
+def api_shows(user: dict = Depends(get_current_user)):
+    require_perm(user, "shows", write=False)
+    cid = user["company_id"]
+    with _db_lock:
+        conn = get_conn()
+        rows = rows_to_list(conn.execute(
+            """SELECT s.*, COALESCE(u.full_name, u.username, '') owner_name,
+               (SELECT COUNT(*) FROM show_items si WHERE si.show_id=s.id AND si.company_id=?) item_count
+               FROM shows s LEFT JOIN users u ON u.id=s.owner_id AND u.company_id=?
+               WHERE s.company_id=? ORDER BY s.id DESC""",
+            (cid, cid, cid),
+        ).fetchall())
+        conn.close()
+    return rows
+
+
+@app.post("/api/shows")
+async def api_show_create(request: Request, user: dict = Depends(get_current_user)):
+    require_perm(user, "shows", write=True)
+    cid = user["company_id"]
+    b = await request.json()
+    title = str(b.get("title", "")).strip()
+    if not title:
+        raise HTTPException(400, "Vui lòng nhập tên show.")
+    with _db_lock:
+        conn = get_conn()
+        code = next_code(conn, cid, "SH")
+        cur = conn.execute(
+            """INSERT INTO shows(company_id, code, title, customer, location, contact, start_at, end_at, owner_id, status, note, created_at)
+               VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (cid, code, title, b.get("customer", ""), b.get("location", ""), b.get("contact", ""),
+             b.get("start_at", ""), b.get("end_at", ""), int(b.get("owner_id") or user["id"]),
+             b.get("status", "draft") or "draft", b.get("note", ""), fmt_dt()),
+        )
+        sid = cur.lastrowid
+        write_audit(conn, cid, user, "create", "shows", sid, f"Tạo show {code} - {title}")
+        row = dict(conn.execute("SELECT * FROM shows WHERE id=? AND company_id=?", (sid, cid)).fetchone())
+        conn.commit()
+        conn.close()
+    notify_company_telegram(cid, "both", f"🎬 Show mới: {code} — {title}\nKhách hàng: {b.get('customer') or '—'}\nĐịa điểm: {b.get('location') or '—'}\nBắt đầu: {b.get('start_at') or '—'}")
+    return row
+
+
+@app.get("/api/shows/{show_id}")
+def api_show_detail(show_id: int, user: dict = Depends(get_current_user)):
+    require_perm(user, "shows", write=False)
+    cid = user["company_id"]
+    with _db_lock:
+        conn = get_conn()
+        s = conn.execute("SELECT s.*, COALESCE(u.full_name, u.username, '') owner_name FROM shows s LEFT JOIN users u ON u.id=s.owner_id WHERE s.id=? AND s.company_id=?", (show_id, cid)).fetchone()
+        if not s:
+            conn.close()
+            raise HTTPException(404, "Không tìm thấy show trong công ty bạn.")
+        items = rows_to_list(conn.execute(
+            "SELECT si.*, i.code, i.name item_name, i.abbr, i.unit, w.name warehouse_name FROM show_items si LEFT JOIN items i ON i.id=si.item_id LEFT JOIN warehouses w ON w.id=si.warehouse_id WHERE si.show_id=? AND si.company_id=?",
+            (show_id, cid),
+        ).fetchall())
+        dispatches = rows_to_list(conn.execute("SELECT * FROM dispatches WHERE show_id=? AND company_id=? ORDER BY id DESC", (show_id, cid)).fetchall())
+        conn.close()
+    return {"show": dict(s), "items": items, "dispatches": dispatches}
+
+
+@app.put("/api/shows/{show_id}")
+async def api_show_update(show_id: int, request: Request, user: dict = Depends(get_current_user)):
+    require_perm(user, "shows", write=True)
+    cid = user["company_id"]
+    b = await request.json()
+    with _db_lock:
+        conn = get_conn()
+        allowed = ["title", "customer", "location", "contact", "start_at", "end_at", "owner_id", "status", "note"]
+        upd = {k: b[k] for k in allowed if k in b}
+        if upd:
+            sql = ",".join([f"{k}=?" for k in upd.keys()])
+            conn.execute(f"UPDATE shows SET {sql} WHERE id=? AND company_id=?", list(upd.values()) + [show_id, cid])
+            write_audit(conn, cid, user, "update", "shows", show_id, f"Cập nhật show #{show_id}")
+        row = conn.execute("SELECT * FROM shows WHERE id=? AND company_id=?", (show_id, cid)).fetchone()
+        conn.commit()
+        conn.close()
+    return dict(row) if row else {}
+
+
+@app.delete("/api/shows/{show_id}")
+def api_show_delete(show_id: int, user: dict = Depends(get_current_user)):
+    require_perm(user, "shows", write=True)
+    cid = user["company_id"]
+    with _db_lock:
+        conn = get_conn()
+        conn.execute("DELETE FROM show_items WHERE show_id=? AND company_id=?", (show_id, cid))
+        conn.execute("DELETE FROM shows WHERE id=? AND company_id=?", (show_id, cid))
+        write_audit(conn, cid, user, "delete", "shows", show_id, f"Xoá show #{show_id}")
+        conn.commit()
+        conn.close()
+    return {"ok": True}
+
+
+@app.post("/api/shows/{show_id}/items")
+async def api_show_add_item(show_id: int, request: Request, user: dict = Depends(get_current_user)):
+    require_perm(user, "shows", write=True)
+    cid = user["company_id"]
+    b = await request.json()
+    with _db_lock:
+        conn = get_conn()
+        cur = conn.execute(
+            "INSERT INTO show_items(company_id, show_id, item_id, qty, warehouse_id, status, note) VALUES(?,?,?,?,?,?,?)",
+            (cid, show_id, int(b["item_id"]), max(1, int(b.get("qty", 1) or 1)), int(b.get("warehouse_id", 0) or 0), "reserved", b.get("note", "")),
+        )
+        sid = cur.lastrowid
+        conn.commit()
+        conn.close()
+    return {"ok": True, "id": sid}
+
+
+@app.delete("/api/show-items/{si_id}")
+def api_show_del_item(si_id: int, user: dict = Depends(get_current_user)):
+    require_perm(user, "shows", write=True)
+    cid = user["company_id"]
+    with _db_lock:
+        conn = get_conn()
+        conn.execute("DELETE FROM show_items WHERE id=? AND company_id=?", (si_id, cid))
+        conn.commit()
+        conn.close()
+    return {"ok": True}
+
+
+@app.post("/api/shows/{show_id}/check")
+def api_show_check(show_id: int, user: dict = Depends(get_current_user)):
+    cid = user["company_id"]
+    with _db_lock:
+        conn = get_conn()
+        items = conn.execute(
+            "SELECT si.*, i.name item_name, i.unit FROM show_items si LEFT JOIN items i ON i.id=si.item_id WHERE si.show_id=? AND si.company_id=?",
+            (show_id, cid),
+        ).fetchall()
+        results, shortages = [], 0
+        for it in items:
+            if it["warehouse_id"]:
+                avail = conn.execute("SELECT COALESCE(SUM(qty_avail),0) FROM stock WHERE company_id=? AND item_id=? AND warehouse_id=?", (cid, it["item_id"], it["warehouse_id"])).fetchone()[0]
+            else:
+                avail = conn.execute("SELECT COALESCE(SUM(qty_avail),0) FROM stock WHERE company_id=? AND item_id=?", (cid, it["item_id"])).fetchone()[0]
+            need = int(it["qty"])
+            lack = max(0, need - int(avail))
+            if lack > 0:
+                shortages += 1
+            results.append({"item_id": it["item_id"], "item_name": it["item_name"], "unit": it["unit"], "need": need, "avail": avail, "lack": lack, "ok": lack == 0})
+        conn.close()
+    return {"show_id": show_id, "shortages": shortages, "items": results}
+
+
+@app.get("/api/dispatches")
+def api_dispatches(user: dict = Depends(get_current_user)):
+    require_perm(user, "dispatches", write=False)
+    cid = user["company_id"]
+    with _db_lock:
+        conn = get_conn()
+        rows = rows_to_list(conn.execute(
+            "SELECT d.*, s.code show_code, s.title show_title, w.name warehouse_name FROM dispatches d LEFT JOIN shows s ON s.id=d.show_id LEFT JOIN warehouses w ON w.id=d.warehouse_id WHERE d.company_id=? ORDER BY d.id DESC",
+            (cid,),
+        ).fetchall())
+        conn.close()
+    return rows
+
+
+@app.post("/api/dispatches")
+async def api_dispatch_create(request: Request, user: dict = Depends(get_current_user)):
+    require_perm(user, "dispatches", write=True)
+    cid = user["company_id"]
+    b = await request.json()
+    with _db_lock:
+        conn = get_conn()
+        code = next_code(conn, cid, "PX")
+        cur = conn.execute(
+            "INSERT INTO dispatches(company_id, code, show_id, warehouse_id, created_by, status, note, created_at) VALUES(?,?,?,?,?,?,?,?)",
+            (cid, code, int(b.get("show_id", 0) or 0), int(b.get("warehouse_id", 0) or 0), user["id"], "submitted", b.get("note", ""), fmt_dt()),
+        )
+        did = cur.lastrowid
+        for it in b.get("items", []):
+            conn.execute("INSERT INTO dispatch_items(company_id, dispatch_id, item_id, qty_req, qty_issued, note) VALUES(?,?,?,?,?,?)",
+                         (cid, did, int(it["item_id"]), int(it.get("qty_req", 1) or 1), 0, it.get("note", "")))
+        write_audit(conn, cid, user, "create", "dispatches", did, f"Lập phiếu xuất {code}")
+        conn.commit()
+        conn.close()
+    notify_company_telegram(cid, "both", f"📦 Phiếu xuất mới: {code} (người lập: {user.get('full_name') or user['username']})")
+    return {"ok": True, "id": did, "code": code}
+
+
+@app.get("/api/dispatches/{did}")
+def api_dispatch_detail(did: int, user: dict = Depends(get_current_user)):
+    require_perm(user, "dispatches", write=False)
+    cid = user["company_id"]
+    with _db_lock:
+        conn = get_conn()
+        d = conn.execute("SELECT d.*, s.title show_title, w.name warehouse_name FROM dispatches d LEFT JOIN shows s ON s.id=d.show_id LEFT JOIN warehouses w ON w.id=d.warehouse_id WHERE d.id=? AND d.company_id=?", (did, cid)).fetchone()
+        if not d:
+            conn.close()
+            raise HTTPException(404, "Không tìm thấy phiếu xuất.")
+        items = rows_to_list(conn.execute("SELECT di.*, i.name item_name, i.unit FROM dispatch_items di LEFT JOIN items i ON i.id=di.item_id WHERE di.dispatch_id=? AND di.company_id=?", (did, cid)).fetchall())
+        conn.close()
+    return {"dispatch": dict(d), "items": items}
+
+
+@app.post("/api/dispatches/{did}/{action}")
+async def api_dispatch_action(did: int, action: str, request: Request, user: dict = Depends(get_current_user)):
+    require_perm(user, "dispatches", write=True)
+    cid = user["company_id"]
+    b = await request.json() if (await request.body()) else {}
+    with _db_lock:
+        conn = get_conn()
+        d = conn.execute("SELECT * FROM dispatches WHERE id=? AND company_id=?", (did, cid)).fetchone()
+        if not d:
+            conn.close()
+            raise HTTPException(404, "Không tìm thấy phiếu xuất.")
+        if action == "wh-approve":
+            conn.execute("UPDATE dispatches SET status='wh_approved', wh_by=?, wh_at=? WHERE id=? AND company_id=?", (user["id"], fmt_dt(), did, cid))
+        elif action == "tech-approve":
+            conn.execute("UPDATE dispatches SET status='tech_approved', tech_by=?, tech_at=? WHERE id=? AND company_id=?", (user["id"], fmt_dt(), did, cid))
+        elif action == "reject":
+            conn.execute("UPDATE dispatches SET status='rejected', reject_reason=? WHERE id=? AND company_id=?", (b.get("reason", ""), did, cid))
+        elif action == "issue":
+            for it in conn.execute("SELECT * FROM dispatch_items WHERE dispatch_id=? AND company_id=?", (did, cid)).fetchall():
+                qty = int(it["qty_req"])
+                st = ensure_stock_row(conn, cid, it["item_id"], d["warehouse_id"])
+                conn.execute("UPDATE stock SET qty_avail=MAX(0,qty_avail-?), qty_out=qty_out+? WHERE id=?", (qty, qty, st["id"]))
+                conn.execute("UPDATE dispatch_items SET qty_issued=? WHERE id=?", (qty, it["id"]))
+                conn.execute("INSERT INTO stock_moves(company_id, item_id, warehouse_id, qty, mtype, ref_type, ref_id, ref_code, note, user_id, created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                             (cid, it["item_id"], d["warehouse_id"], -qty, "out", "dispatch", did, d["code"], "Xuất kho đi show", user["id"], fmt_dt()))
+            conn.execute("UPDATE dispatches SET status='issued', issued_by=?, issued_at=? WHERE id=? AND company_id=?", (user["id"], fmt_dt(), did, cid))
+        write_audit(conn, cid, user, action, "dispatches", did, f"{action} phiếu xuất {d['code']}")
+        conn.commit()
+        conn.close()
+    notify_company_telegram(cid, "both", f"✅ Phiếu xuất {d['code']} cập nhật: {action}")
+    return {"ok": True}
+
+
+@app.get("/api/handovers")
+def api_handovers(user: dict = Depends(get_current_user)):
+    require_perm(user, "handovers", write=False)
+    cid = user["company_id"]
+    with _db_lock:
+        conn = get_conn()
+        rows = rows_to_list(conn.execute("SELECT h.*, s.title show_title FROM handovers h LEFT JOIN shows s ON s.id=h.show_id WHERE h.company_id=? ORDER BY h.id DESC", (cid,)).fetchall())
+        conn.close()
+    return rows
+
+
+@app.post("/api/handovers")
+async def api_handover_create(request: Request, user: dict = Depends(get_current_user)):
+    require_perm(user, "handovers", write=True)
+    cid = user["company_id"]
+    b = await request.json()
+    with _db_lock:
+        conn = get_conn()
+        code = next_code(conn, cid, "BG")
+        cur = conn.execute(
+            "INSERT INTO handovers(company_id, code, htype, show_id, dispatch_id, from_user, to_user, status, note, created_by, created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+            (cid, code, b.get("htype", "issue"), int(b.get("show_id", 0) or 0), int(b.get("dispatch_id", 0) or 0),
+             int(b.get("from_user") or user["id"]), int(b.get("to_user", 0) or 0), "pending", b.get("note", ""), user["id"], fmt_dt()),
+        )
+        hid = cur.lastrowid
+        for it in b.get("items", []):
+            conn.execute("INSERT INTO handover_items(company_id, handover_id, item_id, qty, condition, note) VALUES(?,?,?,?,?,?)",
+                         (cid, hid, int(it["item_id"]), int(it.get("qty", 1) or 1), it.get("condition", "ok"), it.get("note", "")))
+        write_audit(conn, cid, user, "create", "handovers", hid, f"Tạo bàn giao {code}")
+        conn.commit()
+        conn.close()
+    return {"ok": True, "id": hid, "code": code}
+
+
+@app.post("/api/handovers/{hid}/{action}")
+def api_handover_action(hid: int, action: str, user: dict = Depends(get_current_user)):
+    require_perm(user, "handovers", write=True)
+    cid = user["company_id"]
+    with _db_lock:
+        conn = get_conn()
+        if action == "confirm":
+            conn.execute("UPDATE handovers SET status='confirmed', confirmed_by=?, confirmed_at=? WHERE id=? AND company_id=?", (user["id"], fmt_dt(), hid, cid))
+        elif action == "reject":
+            conn.execute("UPDATE handovers SET status='rejected' WHERE id=? AND company_id=?", (hid, cid))
+        conn.commit()
+        conn.close()
+    return {"ok": True}
+
+
+@app.get("/api/returns")
+def api_returns(user: dict = Depends(get_current_user)):
+    require_perm(user, "returns", write=False)
+    cid = user["company_id"]
+    with _db_lock:
+        conn = get_conn()
+        rows = rows_to_list(conn.execute("SELECT r.*, s.title show_title, w.name warehouse_name FROM returns r LEFT JOIN shows s ON s.id=r.show_id LEFT JOIN warehouses w ON w.id=r.warehouse_id WHERE r.company_id=? ORDER BY r.id DESC", (cid,)).fetchall())
+        conn.close()
+    return rows
+
+
+@app.post("/api/returns")
+async def api_return_create(request: Request, user: dict = Depends(get_current_user)):
+    require_perm(user, "returns", write=True)
+    cid = user["company_id"]
+    b = await request.json()
+    with _db_lock:
+        conn = get_conn()
+        code = next_code(conn, cid, "PT")
+        cur = conn.execute("INSERT INTO returns(company_id, code, show_id, warehouse_id, created_by, status, note, created_at) VALUES(?,?,?,?,?,?,?,?)",
+                           (cid, code, int(b.get("show_id", 0) or 0), int(b.get("warehouse_id", 0) or 0), user["id"], "submitted", b.get("note", ""), fmt_dt()))
+        rid = cur.lastrowid
+        for it in b.get("items", []):
+            conn.execute("INSERT INTO return_items(company_id, return_id, item_id, qty_expected, qty_returned, condition, accessory, note) VALUES(?,?,?,?,?,?,?,?)",
+                         (cid, rid, int(it["item_id"]), int(it.get("qty_expected", 0) or 0), int(it.get("qty_returned", 0) or 0),
+                          it.get("condition", "ok"), it.get("accessory", ""), it.get("note", "")))
+        write_audit(conn, cid, user, "create", "returns", rid, f"Tạo phiếu trả {code}")
+        conn.commit()
+        conn.close()
+    return {"ok": True, "id": rid, "code": code}
+
+
+@app.post("/api/returns/{rid}/confirm")
+def api_return_confirm(rid: int, user: dict = Depends(get_current_user)):
+    require_perm(user, "returns", write=True)
+    cid = user["company_id"]
+    with _db_lock:
+        conn = get_conn()
+        r = conn.execute("SELECT * FROM returns WHERE id=? AND company_id=?", (rid, cid)).fetchone()
+        if not r:
+            conn.close()
+            raise HTTPException(404, "Không tìm thấy phiếu trả.")
+        for it in conn.execute("SELECT * FROM return_items WHERE return_id=? AND company_id=?", (rid, cid)).fetchall():
+            qty = int(it["qty_returned"] or 0)
+            st = ensure_stock_row(conn, cid, it["item_id"], r["warehouse_id"])
+            if it["condition"] == "broken":
+                conn.execute("UPDATE stock SET qty_out=MAX(0,qty_out-?), qty_broken=qty_broken+? WHERE id=?", (qty, qty, st["id"]))
+            else:
+                conn.execute("UPDATE stock SET qty_out=MAX(0,qty_out-?), qty_avail=qty_avail+? WHERE id=?", (qty, qty, st["id"]))
+            conn.execute("INSERT INTO stock_moves(company_id, item_id, warehouse_id, qty, mtype, ref_type, ref_id, ref_code, note, user_id, created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                         (cid, it["item_id"], r["warehouse_id"], qty, "in" if it["condition"] != "broken" else "broken", "return", rid, r["code"], "Nhận trả đồ", user["id"], fmt_dt()))
+        conn.execute("UPDATE returns SET status='confirmed', confirmed_by=?, confirmed_at=? WHERE id=? AND company_id=?", (user["id"], fmt_dt(), rid, cid))
+        conn.commit()
+        conn.close()
+    return {"ok": True}
+
+
+@app.get("/api/repairs")
+def api_repairs(user: dict = Depends(get_current_user)):
+    require_perm(user, "repairs", write=False)
+    cid = user["company_id"]
+    with _db_lock:
+        conn = get_conn()
+        rows = rows_to_list(conn.execute("SELECT r.*, i.name item_name, i.code item_code FROM repairs r LEFT JOIN items i ON i.id=r.item_id WHERE r.company_id=? ORDER BY r.id DESC", (cid,)).fetchall())
+        conn.close()
+    return rows
+
+
+@app.post("/api/repairs")
+async def api_repair_create(request: Request, user: dict = Depends(get_current_user)):
+    require_perm(user, "repairs", write=True)
+    cid = user["company_id"]
+    b = await request.json()
+    with _db_lock:
+        conn = get_conn()
+        code = next_code(conn, cid, "SC")
+        cur = conn.execute(
+            "INSERT INTO repairs(company_id, code, item_id, qty, show_id, reported_by, description, fault_pos, status, technician_id, due_date, cost, created_at, note) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (cid, code, int(b.get("item_id", 0) or 0), int(b.get("qty", 1) or 1), int(b.get("show_id", 0) or 0),
+             user["id"], b.get("description", ""), b.get("fault_pos", ""), "new", int(b.get("technician_id", 0) or 0),
+             b.get("due_date", ""), int(b.get("cost", 0) or 0), fmt_dt(), b.get("note", "")),
+        )
+        rid = cur.lastrowid
+        write_audit(conn, cid, user, "create", "repairs", rid, f"Báo hỏng {code}")
+        conn.commit()
+        conn.close()
+    notify_company_telegram(cid, "both", f"🛠 Báo hỏng mới: {code}\nMô tả: {b.get('description') or '—'}\nNgười báo: {user.get('full_name') or user['username']}")
+    return {"ok": True, "id": rid, "code": code}
+
+
+@app.put("/api/repairs/{rid}")
+@app.post("/api/repairs/{rid}/{action}")
+async def api_repair_update(rid: int, request: Request, action: Optional[str] = None, user: dict = Depends(get_current_user)):
+    require_perm(user, "repairs", write=True)
+    cid = user["company_id"]
+    b = await request.json() if (await request.body()) else {}
+    with _db_lock:
+        conn = get_conn()
+        status = b.get("status") or action
+        if status:
+            conn.execute("UPDATE repairs SET status=? WHERE id=? AND company_id=?", (status, rid, cid))
+        if "cost" in b:
+            conn.execute("UPDATE repairs SET cost=? WHERE id=? AND company_id=?", (int(b.get("cost") or 0), rid, cid))
+        if "note" in b:
+            conn.execute("UPDATE repairs SET note=? WHERE id=? AND company_id=?", (str(b.get("note") or ""), rid, cid))
+        conn.commit()
+        conn.close()
+    return {"ok": True}
+
+
+@app.get("/api/purchases")
+def api_purchases(user: dict = Depends(get_current_user)):
+    require_perm(user, "purchases", write=False)
+    cid = user["company_id"]
+    with _db_lock:
+        conn = get_conn()
+        rows = rows_to_list(conn.execute("SELECT * FROM purchases WHERE company_id=? ORDER BY id DESC", (cid,)).fetchall())
+        conn.close()
+    return rows
+
+
+@app.post("/api/purchases")
+async def api_purchase_create(request: Request, user: dict = Depends(get_current_user)):
+    require_perm(user, "purchases", write=True)
+    cid = user["company_id"]
+    b = await request.json()
+    with _db_lock:
+        conn = get_conn()
+        code = next_code(conn, cid, "MS")
+        cur = conn.execute(
+            "INSERT INTO purchases(company_id, code, kind, item_id, item_name, qty, est_cost, actual_cost, supplier, status, requested_by, warehouse_id, note, created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (cid, code, b.get("kind", "part"), int(b.get("item_id", 0) or 0), b.get("item_name", ""),
+             int(b.get("qty", 1) or 1), int(b.get("est_cost", 0) or 0), int(b.get("actual_cost", 0) or 0),
+             b.get("supplier", ""), "requested", user["id"], int(b.get("warehouse_id", 0) or 0), b.get("note", ""), fmt_dt()),
+        )
+        pid = cur.lastrowid
+        write_audit(conn, cid, user, "create", "purchases", pid, f"Đề nghị mua {code}")
+        conn.commit()
+        conn.close()
+    notify_company_telegram(cid, "director", f"💰 Đề nghị mua sắm mới: {code} — {b.get('item_name') or 'Vật tư'} (SL: {b.get('qty',1)}, dự toán: {b.get('est_cost',0)} đ)")
+    return {"ok": True, "id": pid, "code": code}
+
+
+@app.post("/api/purchases/{pid}/{action}")
+async def api_purchase_action(pid: int, action: str, request: Request, user: dict = Depends(get_current_user)):
+    require_perm(user, "purchases", write=True)
+    cid = user["company_id"]
+    b = await request.json() if (await request.body()) else {}
+    with _db_lock:
+        conn = get_conn()
+        p = conn.execute("SELECT * FROM purchases WHERE id=? AND company_id=?", (pid, cid)).fetchone()
+        if not p:
+            conn.close()
+            raise HTTPException(404, "Không tìm thấy đề nghị mua.")
+        if action == "process":
+            conn.execute("UPDATE purchases SET status='processing', accountant_id=?, accountant_at=?, supplier=?, actual_cost=? WHERE id=? AND company_id=?",
+                         (user["id"], fmt_dt(), b.get("supplier", p["supplier"]), int(b.get("actual_cost") or p["est_cost"] or 0), pid, cid))
+        elif action == "approve":
+            conn.execute("UPDATE purchases SET status='approved', director_id=?, director_at=? WHERE id=? AND company_id=?", (user["id"], fmt_dt(), pid, cid))
+        elif action == "reject":
+            conn.execute("UPDATE purchases SET status='rejected', reject_reason=? WHERE id=? AND company_id=?", (b.get("reason", ""), pid, cid))
+        elif action == "pay":
+            conn.execute("UPDATE purchases SET status='paid', pay_method=?, pay_ref=?, paid_at=? WHERE id=? AND company_id=?", (b.get("pay_method", "transfer"), b.get("pay_ref", ""), fmt_dt(), pid, cid))
+        elif action == "receive":
+            conn.execute("UPDATE purchases SET status='received', received_at=? WHERE id=? AND company_id=?", (fmt_dt(), pid, cid))
+            if p["item_id"] and p["warehouse_id"]:
+                st = ensure_stock_row(conn, cid, p["item_id"], p["warehouse_id"])
+                conn.execute("UPDATE stock SET qty_total=qty_total+?, qty_avail=qty_avail+? WHERE id=?", (p["qty"], p["qty"], st["id"]))
+        conn.commit()
+        conn.close()
+    notify_company_telegram(cid, "director", f"📋 Mua sắm {p['code']} cập nhật: {action}")
+    return {"ok": True}
+
+
+@app.get("/api/stocktakes")
+def api_stocktakes(user: dict = Depends(get_current_user)):
+    require_perm(user, "stocktakes", write=False)
+    cid = user["company_id"]
+    with _db_lock:
+        conn = get_conn()
+        rows = rows_to_list(conn.execute("SELECT s.*, w.name warehouse_name FROM stocktakes s LEFT JOIN warehouses w ON w.id=s.warehouse_id WHERE s.company_id=? ORDER BY s.id DESC", (cid,)).fetchall())
+        conn.close()
+    return rows
+
+
+@app.post("/api/stocktakes")
+async def api_stocktake_create(request: Request, user: dict = Depends(get_current_user)):
+    require_perm(user, "stocktakes", write=True)
+    cid = user["company_id"]
+    b = await request.json()
+    wid = int(b.get("warehouse_id", 0) or 0)
+    with _db_lock:
+        conn = get_conn()
+        code = next_code(conn, cid, "KK")
+        cur = conn.execute("INSERT INTO stocktakes(company_id, code, warehouse_id, plan_date, status, assigned_to, created_by, created_at, note) VALUES(?,?,?,?,?,?,?,?,?)",
+                           (cid, code, wid, b.get("plan_date", ""), "open", int(b.get("assigned_to", 0) or 0), user["id"], fmt_dt(), b.get("note", "")))
+        sid = cur.lastrowid
+        for r in conn.execute("SELECT item_id, qty_total FROM stock WHERE company_id=? AND warehouse_id=?", (cid, wid)).fetchall():
+            conn.execute("INSERT INTO stocktake_items(company_id, stocktake_id, item_id, system_qty, actual_qty) VALUES(?,?,?,?,?)", (cid, sid, r["item_id"], r["qty_total"], -1))
+        conn.commit()
+        conn.close()
+    return {"ok": True, "id": sid, "code": code}
+
+
+@app.post("/api/alerts/scan")
+def api_alerts_scan(user: dict = Depends(get_current_user)):
+    require_perm(user, "alerts", write=True)
+    cid = user["company_id"]
+    created = 0
+    with _db_lock:
+        conn = get_conn()
+        for r in conn.execute(
+            "SELECT i.id, i.name, i.min_stock, w.name wname, st.qty_avail FROM stock st JOIN items i ON i.id=st.item_id JOIN warehouses w ON w.id=st.warehouse_id WHERE st.company_id=? AND i.min_stock > 0 AND st.qty_avail < i.min_stock",
+            (cid,),
+        ).fetchall():
+            title = f"Tồn thấp: {r['name']} tại {r['wname']} ({r['qty_avail']}/{r['min_stock']})"
+            if not conn.execute("SELECT id FROM alerts WHERE company_id=? AND title=? AND status='open'", (cid, title)).fetchone():
+                conn.execute("INSERT INTO alerts(company_id, level, atype, title, body, entity, entity_id, status, created_at) VALUES(?,?,?,?,?,?,?,?,?)",
+                             (cid, "warn", "low_stock", title, "Cần kiểm tra bổ sung tồn kho.", "items", r["id"], "open", fmt_dt()))
+                created += 1
+        conn.commit()
+        conn.close()
+    if created:
+        notify_company_telegram(cid, "director", f"⚠️ Quét cảnh báo phát hiện {created} thiết bị dưới định mức tồn kho!")
+    return {"ok": True, "created": created}
+
+
+# ---------------------------------------------------------------------------
+# Telegram Bot & AI Chatbot endpoints (per-company!)
+# ---------------------------------------------------------------------------
+@app.get("/api/integrations/bot-config")
+def api_bot_config_get(user: dict = Depends(get_current_user)):
+    require_perm(user, "settings", write=False)
+    with _db_lock:
+        conn = get_conn()
+        co = dict(conn.execute(
+            "SELECT id, code, name, tg_enabled, tg_bot_token, tg_director_chat_id, tg_staff_chat_id, ai_provider, ai_api_key, ai_model, ai_system_prompt FROM companies WHERE id=?",
+            (user["company_id"],),
+        ).fetchone())
+        conn.close()
+    # Mask secrets safely
+    co["has_tg_token"] = bool(co.get("tg_bot_token"))
+    co["has_ai_key"] = bool(co.get("ai_api_key"))
+    co["tg_bot_token"] = ""
+    co["ai_api_key"] = ""
+    return co
+
+
+@app.put("/api/integrations/bot-config")
+async def api_bot_config_put(request: Request, user: dict = Depends(get_current_user)):
+    require_perm(user, "settings", write=True)
+    cid = user["company_id"]
+    b = await request.json()
+    with _db_lock:
+        conn = get_conn()
+        co = conn.execute("SELECT * FROM companies WHERE id=?", (cid,)).fetchone()
+        new_tg_token = str(b.get("tg_bot_token", "")).strip() or co["tg_bot_token"]
+        new_ai_key = str(b.get("ai_api_key", "")).strip() or co["ai_api_key"]
+        conn.execute(
+            """UPDATE companies SET tg_enabled=?, tg_bot_token=?, tg_director_chat_id=?, tg_staff_chat_id=?,
+               ai_provider=?, ai_api_key=?, ai_model=?, ai_system_prompt=? WHERE id=?""",
+            (
+                1 if b.get("tg_enabled") else 0,
+                new_tg_token,
+                str(b.get("tg_director_chat_id", "")).strip(),
+                str(b.get("tg_staff_chat_id", "")).strip(),
+                str(b.get("ai_provider", "gemini")).strip(),
+                new_ai_key,
+                str(b.get("ai_model", "gemini-2.0-flash")).strip(),
+                str(b.get("ai_system_prompt", "")).strip(),
+                cid,
+            ),
+        )
+        write_audit(conn, cid, user, "update_bot", "companies", cid, "Cập nhật cấu hình Telegram Bot & Trợ lý AI")
+        conn.commit()
+        conn.close()
+    return {"ok": True}
+
+
+@app.post("/api/telegram/test")
+async def api_telegram_test(request: Request, user: dict = Depends(get_current_user)):
+    require_perm(user, "settings", write=True)
+    cid = user["company_id"]
+    b = await request.json() if (await request.body()) else {}
+    target = b.get("target", "director")
+    with _db_lock:
+        conn = get_conn()
+        co = conn.execute("SELECT * FROM companies WHERE id=?", (cid,)).fetchone()
+        conn.close()
+    if not co or not co["tg_bot_token"]:
+        raise HTTPException(400, "Chưa cấu hình Telegram Bot Token.")
+    chat_id = co["tg_director_chat_id"] if target == "director" else co["tg_staff_chat_id"]
+    if not chat_id:
+        raise HTTPException(400, f"Chưa nhập Chat ID cho {target}.")
+    ok_send, msg = _send_telegram_raw(co["tg_bot_token"], str(chat_id).split(",")[0].strip(), f"✅ [{co['name']}] Kết nối Telegram Bot G7 Manager v3 thành công!")
+    if not ok_send:
+        raise HTTPException(400, msg)
+    return {"ok": True, "message": msg}
+
+
+@app.post("/api/telegram/daily-report")
+def api_telegram_daily_report(user: dict = Depends(get_current_user)):
+    require_perm(user, "settings", write=True)
+    cid = user["company_id"]
+    ans, prov = ask_company_ai(cid, "Hãy tóm tắt ngắn gọn tình hình thiết bị, show sắp tới, máy hỏng và tài khoản sắp hết hạn hôm nay.")
+    notify_company_telegram(cid, "director", f"🤖 [Báo cáo AI tự động · {prov}]\n\n{ans}")
+    return {"ok": True, "preview": ans, "provider": prov}
+
+
+@app.post("/api/ai/chat")
+async def api_ai_chat(request: Request, user: dict = Depends(get_current_user)):
+    cid = user["company_id"]
+    b = await request.json()
+    q = str(b.get("message", "")).strip()
+    if not q:
+        raise HTTPException(400, "Vui lòng nhập câu hỏi.")
+    ans, prov = ask_company_ai(cid, q)
+    with _db_lock:
+        conn = get_conn()
+        conn.execute("INSERT INTO chat_logs(company_id, user_id, channel, question, answer, created_at) VALUES(?,?,?,?,?,?)",
+                     (cid, user["id"], "web", q, ans, fmt_dt()))
+        conn.commit()
+        conn.close()
+    return {"answer": ans, "provider": prov, "company_code": user["company_code"]}
+
+
+@app.post("/api/telegram/webhook/{company_code}")
+async def api_telegram_webhook(company_code: str, request: Request):
+    """Receive messages sent directly to the company's Telegram Bot and answer with AI."""
+    code = clean_company_code(company_code)
+    payload = await request.json()
+    msg = payload.get("message") or payload.get("edited_message") or {}
+    text = str(msg.get("text", "")).strip()
+    chat_id = str((msg.get("chat") or {}).get("id", "")).strip()
+    if not text or not chat_id:
+        return {"ok": True}
+    with _db_lock:
+        conn = get_conn()
+        co = conn.execute("SELECT * FROM companies WHERE upper(code)=? AND active=1", (code,)).fetchone()
+        conn.close()
+    if not co or not co["tg_bot_token"]:
+        return {"ok": True}
+    # Respond with company-isolated AI answer
+    ans, _ = ask_company_ai(co["id"], text)
+    _send_telegram_raw(co["tg_bot_token"], chat_id, ans)
+    return {"ok": True}
+
+
+# ---------------------------------------------------------------------------
+# Settings, Reports CSV, Backup/Restore, Clear Demo (company-scoped)
+# ---------------------------------------------------------------------------
+@app.get("/api/settings")
+def api_settings_get(user: dict = Depends(get_current_user)):
+    require_perm(user, "settings", write=False)
+    cid = user["company_id"]
+    with _db_lock:
+        conn = get_conn()
+        s = {r["key"]: r["value"] for r in conn.execute("SELECT key, value FROM settings WHERE company_id=?", (cid,)).fetchall()}
+        conn.close()
+    s["company_code"] = user["company_code"]
+    return s
+
+
+@app.put("/api/settings")
+async def api_settings_put(request: Request, user: dict = Depends(get_current_user)):
+    require_perm(user, "settings", write=True)
+    cid = user["company_id"]
+    body = await request.json()
+    with _db_lock:
+        conn = get_conn()
+        for k, v in body.items():
+            if k == "company_code":
+                continue
+            conn.execute("INSERT OR REPLACE INTO settings(company_id, key, value) VALUES(?, ?, ?)", (cid, str(k), str(v)))
+        if body.get("company_name"):
+            conn.execute("UPDATE companies SET name=? WHERE id=?", (str(body["company_name"]).strip(), cid))
+        write_audit(conn, cid, user, "update", "settings", cid, "Cập nhật cài đặt công ty")
+        conn.commit()
+        conn.close()
+    return {"ok": True}
+
+
+@app.get("/api/reports/{kind}")
+def api_reports_csv(kind: str, user: dict = Depends(get_current_user)):
+    require_perm(user, "reports", write=False)
+    cid = user["company_id"]
+    buf = io.StringIO()
+    buf.write("\ufeff")
+    w = csv.writer(buf)
+    with _db_lock:
+        conn = get_conn()
+        if kind == "stock":
+            w.writerow(["Mã", "Thiết bị", "Kho", "Tổng", "Khả dụng", "Đang đi show", "Hỏng"])
+            for r in conn.execute("SELECT i.code, i.name, wn.name, st.qty_total, st.qty_avail, st.qty_out, st.qty_broken FROM stock st JOIN items i ON i.id=st.item_id JOIN warehouses wn ON wn.id=st.warehouse_id WHERE st.company_id=?", (cid,)):
+                w.writerow(list(r))
+        elif kind == "repairs":
+            w.writerow(["Mã", "Thiết bị", "SL", "Mô tả lỗi", "Trạng thái", "Chi phí", "Ngày báo"])
+            for r in conn.execute("SELECT r.code, i.name, r.qty, r.description, r.status, r.cost, r.created_at FROM repairs r LEFT JOIN items i ON i.id=r.item_id WHERE r.company_id=?", (cid,)):
+                w.writerow(list(r))
+        elif kind == "cost":
+            w.writerow(["Mã", "Hạng mục", "SL", "Dự toán", "Thực tế", "Nhà cung cấp", "Trạng thái"])
+            for r in conn.execute("SELECT code, item_name, qty, est_cost, actual_cost, supplier, status FROM purchases WHERE company_id=?", (cid,)):
+                w.writerow(list(r))
+        else:
+            w.writerow(["Mã", "Tên", "Viết tắt", "Đơn vị", "Tồn tối thiểu"])
+            for r in conn.execute("SELECT code, name, abbr, unit, min_stock FROM items WHERE company_id=?", (cid,)):
+                w.writerow(list(r))
+        conn.close()
+    return Response(content=buf.getvalue(), media_type="text/csv; charset=utf-8",
+                    headers={"Content-Disposition": f'attachment; filename="g7-{user["company_code"]}-{kind}.csv"'})
+
+
+@app.get("/api/backup")
+def api_backup(user: dict = Depends(get_current_user)):
+    require_perm(user, "settings", write=True)
+    if not DB_PATH.exists():
+        raise HTTPException(404, "Chưa có file cơ sở dữ liệu.")
+    return FileResponse(str(DB_PATH), filename=f"g7-backup-{now_utc().strftime('%Y%m%d')}.db", media_type="application/octet-stream")
+
+
+@app.post("/api/admin/clear-demo")
+def api_clear_demo(user: dict = Depends(get_current_user)):
+    require_perm(user, "settings", write=True)
+    cid = user["company_id"]
+    tables = ["show_items", "shows", "dispatch_items", "dispatches", "handover_items", "handovers", "return_items", "returns", "repairs", "purchases", "stocktake_items", "stocktakes", "stock_moves", "alerts", "seqs"]
+    with _db_lock:
+        conn = get_conn()
+        for t in tables:
+            conn.execute(f"DELETE FROM {t} WHERE company_id=?", (cid,))
+        write_audit(conn, cid, user, "clear_demo", "system", 0, "Đã xoá dữ liệu thử nghiệm của công ty")
+        conn.commit()
+        conn.close()
+    return {"ok": True}
+
+
+# ---------------------------------------------------------------------------
+# Static frontend + SPA fallback
+# ---------------------------------------------------------------------------
+if WEB_DIR.exists():
+    app.mount("/static", StaticFiles(directory=str(WEB_DIR)), name="static")
+
+
+@app.get("/{full_path:path}")
+def serve_spa(full_path: str):
+    if full_path.startswith("api/"):
+        raise HTTPException(404, "API không tồn tại.")
+    target = WEB_DIR / full_path
+    if full_path and target.is_file() and WEB_DIR in target.resolve().parents:
+        return FileResponse(str(target))
+    return FileResponse(str(WEB_DIR / "index.html"))
+
+
+if __name__ == "__main__":
+    import uvicorn
+    port = int(os.environ.get("PORT", "8080"))
+    uvicorn.run("server:app", host="0.0.0.0", port=port, reload=False)
