@@ -531,8 +531,8 @@
         },
         {
           "name": "photo",
-          "label": "Ảnh",
-          "type": "text"
+          "label": "Ảnh thiết bị",
+          "type": "image"
         }
       ],
       "list": [
