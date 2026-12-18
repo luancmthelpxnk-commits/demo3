@@ -128,10 +128,14 @@ function pageHead(title, sub, actions) {
   return '<div class="page-head"><div><h1>' + h(title) + '</h1>' + (sub ? '<div class="sub">' + h(sub) + '</div>' : '') + '</div><div class="spacer"></div><div class="btn-row">' + (actions || '') + '</div></div>';
 }
 function setView(html) { const v = $('#view'); if (v) v.innerHTML = html; }
+
+const ICON_LOGOUT = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>';
+const ICON_GPT = '<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M22.282 9.821a5.985 5.985 0 0 0-.516-4.91 6.046 6.046 0 0 0-6.51-2.9A6.065 6.065 0 0 0 4.981 4.18a5.985 5.985 0 0 0-3.998 2.9 6.046 6.046 0 0 0 .743 7.097 5.98 5.98 0 0 0 .51 4.911 6.051 6.051 0 0 0 6.515 2.9A5.985 5.985 0 0 0 13.26 24a6.056 6.056 0 0 0 5.772-4.206 5.99 5.99 0 0 0 3.997-2.9 6.056 6.056 0 0 0-.747-7.073zM13.26 22.43a4.476 4.476 0 0 1-2.876-1.04l.141-.081 4.779-2.758a.795.795 0 0 0 .392-.681v-6.737l2.02 1.168a.071.071 0 0 1 .038.052v5.583a4.504 4.504 0 0 1-4.494 4.494zM3.6 18.304a4.47 4.47 0 0 1-.535-3.014l.142.085 4.783 2.759a.771.771 0 0 0 .78 0l5.843-3.369v2.332a.08.08 0 0 1-.033.062L9.74 19.95a4.5 4.5 0 0 1-6.14-1.646zM2.34 7.896a4.485 4.485 0 0 1 2.366-1.973V11.6a.766.766 0 0 0 .388.676l5.815 3.355-2.02 1.168a.076.076 0 0 1-.071 0l-4.83-2.786A4.504 4.504 0 0 1 2.34 7.872zm16.597 3.855l-5.833-3.387L15.119 7.2a.076.076 0 0 1 .071 0l4.83 2.791a4.494 4.494 0 0 1-.676 8.105v-5.678a.79.79 0 0 0-.407-.667zm2.01-3.023l-.141-.085-4.774-2.782a.776.776 0 0 0-.785 0L9.409 9.23V6.897a.066.066 0 0 1 .028-.061l4.83-2.787a4.5 4.5 0 0 1 6.68 4.66zm-12.64 4.135l-2.02-1.164a.08.08 0 0 1-.038-.057V6.075a4.5 4.5 0 0 1 7.375-3.453l-.142.08L8.704 5.46a.795.795 0 0 0-.393.681zm1.097-2.365l2.602-1.5 2.607 1.5v2.999l-2.597 1.5-2.607-1.5z"/></svg>';
 function tbl(heads, rows, cls) {
   const empty = '<tr><td class="empty" colspan="' + heads.length + '">Chưa có dữ liệu</td></tr>';
   const body = Array.isArray(rows) ? (rows.length ? rows.join('') : empty) : (rows || empty);
-  return '<div class="tbl-wrap"><table class="tbl ' + (cls || '') + '"><thead><tr>' + heads.map(x => '<th>' + x + '</th>').join('') + '</tr></thead><tbody>' + body + '</tbody></table></div>';
+  const hint = heads.length >= 5 ? '<div class="swipe-hint">Vuốt ngang để xem các cột còn lại →</div>' : '';
+  return '<div class="tbl-wrap">' + hint + '<table class="tbl ' + (cls || '') + '"><thead><tr>' + heads.map(x => '<th>' + x + '</th>').join('') + '</tr></thead><tbody>' + body + '</tbody></table></div>';
 }
 function card(title, bodyHtml, extra) {
   return '<div class="card"><div class="card-h"><h3>' + h(title) + '</h3><div class="spacer"></div>' + (extra || '') + '</div><div class="card-b' + (bodyHtml && bodyHtml.indexOf('<div class="tbl-wrap">') === 0 ? ' flush' : '') + '">' + bodyHtml + '</div></div>';
@@ -147,6 +151,7 @@ function bindFilter(input, root) {
 }
 
 function navGroups() {
+  if (S.isSuper) return [];
   const order = ['Điều hành', 'Vận hành', 'Tài sản', 'Tài chính', 'Hệ thống'];
   const g = {};
   S.modules.forEach(m => {
@@ -181,35 +186,38 @@ function shell() {
     grp.list.map(m => '<a href="#/' + m.key + '" data-k="' + m.key + '"><span class="ic">' + h(m.icon || '•') + '</span><span>' + h(m.label) + '</span></a>').join('')
   ).join('');
   const hasExp = false;
-  const mobTabs = [
-    canView('dashboard') ? '<a href="#/dashboard" data-m="dashboard"><span class="mic">🏠</span><span>Tổng quan</span></a>' : '',
+  const mobTabs = S.isSuper ? [
+    '<a href="#/super" data-m="super"><span class="mic">👑</span><span>Quản trị</span></a>',
+    '<a href="#/more" data-m="more"><span class="mic">⋯</span><span>Thêm</span></a>'
+  ].join('') : [
+    canView('dashboard') ? '<a href="#/dashboard" data-m="dashboard"><span class="mic">🏠</span><span>Trang chủ</span></a>' : '',
+    canView('repairs') ? '<a href="#/repairs" data-m="repairs"><span class="mic">🔧</span><span>Báo hỏng</span></a>' : '',
     canView('shows') ? '<a href="#/shows" data-m="shows"><span class="mic">🎬</span><span>Show</span></a>' : '',
-    (canView('warehouses') ? '<a href="#/warehouses" data-m="warehouses"><span class="mic">🏬</span><span>Kho</span></a>' : ''),
-    canView('catalog') ? '<a href="#/catalog" data-m="catalog"><span class="mic">📦</span><span>Thiết bị</span></a>' : '',
-    '<button type="button" id="mob-menu"><span class="mic">☰</span><span>Menu</span></button>'
+    canView('warehouses') ? '<a href="#/warehouses" data-m="warehouses"><span class="mic">🏬</span><span>Kho</span></a>' : '',
+    '<a href="#/more" data-m="more"><span class="mic">⋯</span><span>Thêm</span></a>'
   ].join('');
   $('#app').innerHTML =
     '<div class="nav-backdrop" id="nav-bd"></div>' +
-    '<aside class="sidebar"><div class="brand"><div class="logo">G7</div><div><div class="t1">VG7</div><div class="t2" id="brand-sub">Quản lý thiết bị & show</div></div><button type="button" class="drawer-x" id="drawer-x">✕</button></div>' +
-    '<nav class="nav" id="nav">' + nav + '</nav><div class="foot" id="foot">VG7 • ' + h(S.settings.company_short || 'G7') + '</div></aside>' +
+    '<aside class="sidebar"><div class="brand"><div class="logo">G7</div><div><div class="t1">VG7</div><div class="t2" id="brand-sub">' + (S.isSuper ? 'Quản trị phần mềm' : 'Quản lý thiết bị & show') + '</div></div><button type="button" class="drawer-x" id="drawer-x">✕</button></div>' +
+    '<nav class="nav" id="nav">' + nav + '</nav><div class="foot" id="foot">VG7 • ' + h(S.settings.company_short || 'VG7') + '</div></aside>' +
     '<div class="main"><div class="topbar">' +
     '<button type="button" class="btn-menu" id="btn-menu" aria-label="Menu">☰</button>' +
-    '<div class="crumb" id="crumb">Bảng điều khiển</div>' + (S.company ? '<span class="co-pill" title="Mã công ty đăng nhập">🏢 ' + h(S.company.code) + '</span>' : '') + '<div class="spacer"></div>' +
+    '<div class="crumb" id="crumb">' + (S.isSuper ? 'Quản trị Công ty' : 'Trang chủ') + '</div>' + (!S.isSuper && S.company ? '<span class="co-pill" title="Mã công ty đăng nhập">🏢 ' + h(S.company.code) + '</span>' : '') + '<div class="spacer"></div>' +
     (hasExp ? '<span class="exp-pill" id="me-exp" title="Thời hạn tài khoản">⏱ —</span>' : '') +
-    '<button class="btn sm" id="btn-scan-qr" title="Quét QR sản phẩm">📷 <span class="btn-text">Quét QR</span></button>' +
-    '<button class="btn sm" id="btn-search" title="Tìm nhanh">⌕ <span class="btn-text">Tìm nhanh</span></button>' +
-    (canView('alerts') ? '<button class="btn sm" id="btn-alerts">🔔 <span id="alert-n">0</span></button>' : '') +
+    (!S.isSuper ? '<button class="btn sm" id="btn-search" title="Tìm nhanh">⌕ <span class="btn-text">Tìm nhanh</span></button>' : '') +
+    (!S.isSuper && canView('alerts') ? '<button class="btn sm" id="btn-alerts">🔔 <span id="alert-n">0</span></button>' : '') +
     '<div class="userbox"><div class="avatar">' + h((u.full_name || u.username || '?').slice(0, 2).toUpperCase()) + '</div>' +
-    '<div class="u-text"><div class="nm">' + h(u.full_name || u.username) + '</div><div class="rl">' + h(roleLabel(u.role)) + '</div></div>' +
-    '<button class="btn xs ghost" id="btn-logout" title="Đăng xuất">Thoát</button></div></div>' +
+    '<div class="u-text"><div class="nm">' + h(u.full_name || u.username) + '</div><div class="rl">' + h(S.isSuper ? 'Chủ phần mềm' : roleLabel(u.role)) + '</div></div>' +
+    '<button type="button" class="btn-logout-ic" id="btn-logout" title="Đăng xuất" aria-label="Đăng xuất">' + ICON_LOGOUT + '</button></div></div>' +
     '<div class="view" id="view"></div></div>' +
-    '<nav class="mob-bar">' + mobTabs + '</nav><button type="button" class="qr-fab-float" id="qr-fab-float" title="Quét QR">📷</button><button type="button" class="ai-fab" id="ai-fab" title="Trợ lý AI">🤖</button>';
+    '<nav class="mob-bar">' + mobTabs + '</nav>' +
+    (!S.isSuper ? '<button type="button" class="qr-fab-float" id="qr-fab-float" title="Quét QR">📷</button><button type="button" class="ai-fab" id="ai-fab" title="Trợ lý AI">' + ICON_GPT + '</button>' : '');
   $('#btn-logout').onclick = logout;
-  $('#btn-search').onclick = quickSearch;
-  $('#btn-scan-qr').onclick = openQRScanner;
+  if ($('#btn-search')) $('#btn-search').onclick = quickSearch;
   if ($('#btn-alerts')) $('#btn-alerts').onclick = () => { location.hash = '#/alerts'; };
-  $('#btn-menu').onclick = () => openDrawer(true);
-  $('#mob-menu').onclick = () => openDrawer(true);
+  if ($('#btn-menu')) $('#btn-menu').onclick = () => openDrawer(true);
+  if ($('#qr-fab-float')) $('#qr-fab-float').onclick = openQRScanner;
+  if ($('#ai-fab')) $('#ai-fab').onclick = openAIChat;
   if ($('#qr-fab-float')) $('#qr-fab-float').onclick = openQRScanner;
   $('#ai-fab').onclick = openAIChat;
   $('#drawer-x').onclick = () => openDrawer(false);
@@ -287,8 +295,7 @@ function bootSetup() {
     '<div class="login-wrap"><div class="login-art"><div class="big">VG7</div></div>' +
     '<div class="login-box"><div class="login-card"><h2 style="margin-bottom:6px">Khởi tạo Admin VG7</h2>' +
     '<p class="muted small">Tạo tài khoản chủ phần mềm (Super Admin) duy nhất.</p>' +
-    '<div style="margin-top:12px"><label class="f">Tên đơn vị *</label><input class="inp" id="rg-name" placeholder="Nhập tên đơn vị"></div>' +
-    '<div style="margin-top:10px"><label class="f">Mã công ty</label><input class="inp mono" id="rg-code" placeholder="Nhập mã công ty" style="text-transform:uppercase"></div>' +
+
     '<div style="margin-top:10px"><label class="f">Tên đăng nhập Admin *</label><input class="inp" id="rg-u" autocomplete="username" placeholder="admin"></div>' +
     '<div style="margin-top:10px"><label class="f">Mật khẩu * (tối thiểu 6 ký tự)</label><input class="inp" id="rg-p" type="password" autocomplete="new-password" placeholder="••••••"></div>' +
     '<div id="rg-err" class="small" style="color:#dc2626;min-height:18px;margin-top:6px"></div>' +
@@ -296,14 +303,14 @@ function bootSetup() {
     '</div></div></div>';
   $('#rg-go').onclick = async () => {
     const body = {
-      company_name: $('#rg-name').value.trim(),
-      company_code: $('#rg-code').value.trim().toUpperCase(),
+      company_name: 'VG7',
+      company_code: 'VG7',
       full_name: 'Admin Chủ Phần Mềm',
       username: $('#rg-u').value.trim(),
       pin: $('#rg-p').value
     };
-    if (!body.company_name || !body.username || body.pin.length < 6) {
-      $('#rg-err').textContent = 'Nhập đầy đủ tên đơn vị, tên đăng nhập và mật khẩu tối thiểu 6 ký tự.';
+    if (!body.username || body.pin.length < 6) {
+      $('#rg-err').textContent = 'Nhập tên đăng nhập và mật khẩu tối thiểu 6 ký tự.';
       return;
     }
     const b = $('#rg-go'); b.disabled = true;
@@ -381,20 +388,23 @@ const PAGES = {};
 function go(hash) { if (location.hash === hash) route(); else location.hash = hash; }
 async function route() {
   if (!S.user) return;
-  const raw = (location.hash || '#/dashboard').replace(/^#\/?/, '');
+  const raw = (location.hash || (S.isSuper ? '#/super' : '#/dashboard')).replace(/^#\/?/, '');
   const seg = raw.split('/');
-  const key = seg[0] || 'dashboard';
+  let key = seg[0] || (S.isSuper ? 'super' : 'dashboard');
+  if (S.isSuper && key !== 'super' && key !== 'more') { key = 'super'; }
   const param = seg[1] ? decodeURIComponent(seg[1]) : '';
   $$('#nav a').forEach(a => a.classList.toggle('on', a.dataset.k === key));
   $$('.mob-bar a').forEach(a => a.classList.toggle('on', a.dataset.m === key));
   const mod = S.modules.find(m => m.key === key);
   const crumb = $('#crumb');
-  if (crumb) crumb.textContent = (mod ? mod.label : 'Bảng điều khiển');
-  if (mod) document.title = mod.label + ' · VG7';
+  const titleMap = { super: 'Quản trị Công ty', more: 'Thêm' };
+  const pageTitle = titleMap[key] || (mod ? mod.label : 'Trang chủ');
+  if (crumb) crumb.textContent = pageTitle;
+  document.title = pageTitle + ' · VG7';
   const v = $('#view');
   if (!v) return;
   v.innerHTML = '<div class="empty">Đang tải…</div>';
-  if (key !== 'super' && !canView(key)) {
+  if (key !== 'super' && key !== 'more' && !canView(key)) {
     v.innerHTML = '<div class="card"><div class="card-b" style="text-align:center;padding:34px 16px"><div style="font-size:32px">🔒</div><h3 style="margin-top:8px">Bạn không có quyền truy cập mục này</h3><div class="muted small" style="margin-top:6px">Tài khoản của bạn chỉ xem và thao tác được các chức năng đã được phân quyền.</div><button class="btn pri sm" style="margin-top:14px" onclick="location.hash=\'#/dashboard\'">Về Bảng điều khiển</button></div></div>';
     return;
   }
@@ -406,6 +416,50 @@ async function route() {
       '<button class="btn sm" style="margin-top:10px" onclick="location.reload()">Tải lại trang</button></div></div>';
   }
 }
+
+/* ============================== more (mobile menu cards) ============================== */
+const MOD_SUB = {
+  dashboard: 'Tổng quan thiết bị, show và cảnh báo',
+  shows: 'Lịch, giữ chỗ, kiểm tra trùng & nhân sự',
+  availability: 'Kiểm tra đủ – thiếu theo lịch show',
+  dispatches: 'Làm phiếu xuất cho show',
+  handovers: 'Theo dõi và xác nhận giao nhận thực tế',
+  returns: 'Làm phiếu trả về kho & tình trạng',
+  catalog: 'Tên, mã, nhóm, ảnh và màu thiết bị',
+  warehouses: 'Tồn kho theo từng kho và địa điểm',
+  repairs: 'Báo máy hỏng, duyệt, theo dõi sửa',
+  purchases: 'Gợi ý mua, đơn mua, nhận hàng',
+  stocktakes: 'Đếm lại và chỉnh số lượng thực tế',
+  alerts: 'Sắp hết, hạn, việc cần làm',
+  reports: 'Tồn kho, theo show, tài sản',
+  audit: 'Ai làm gì, lúc nào',
+  users: 'Tài khoản nhân sự và phân quyền',
+  settings: 'Thông tin công ty, Telegram, sao lưu',
+  guide: 'Cách dùng từng bước theo vai trò',
+  integrations: 'Nhập / xuất dữ liệu mở rộng'
+};
+PAGES.more = async function () {
+  const u = S.user || {};
+  const cards = [];
+  if (S.isSuper) {
+    cards.push('<a class="more-card" href="#/super"><div class="mc-ic">👑</div><div><div class="mc-t">Quản trị Công ty</div><div class="mc-s">Công ty, gia hạn, thanh toán, key kích hoạt</div></div><div class="mc-arr">›</div></a>');
+  } else {
+    navGroups().forEach(grp => {
+      grp.list.forEach(m => {
+        cards.push('<a class="more-card" href="#/' + h(m.key) + '"><div class="mc-ic">' + h(m.icon || '•') + '</div><div><div class="mc-t">' + h(m.label) + '</div><div class="mc-s">' + h(MOD_SUB[m.key] || grp.name) + '</div></div><div class="mc-arr">›</div></a>');
+      });
+    });
+  }
+  setView(
+    pageHead('Thêm', S.isSuper ? 'Chủ phần mềm VG7' : 'Tất cả chức năng theo quyền tài khoản') +
+    '<div class="more-list">' + cards.join('') + '</div>' +
+    '<div class="mob-user-card">' +
+      '<div class="small muted">Đang đăng nhập: <b>' + h(u.full_name || u.username || '') + '</b> · ' + h(S.isSuper ? 'Chủ phần mềm' : roleLabel(u.role)) + '</div>' +
+      '<button type="button" class="btn dan" id="more-logout" style="width:100%;margin-top:10px;display:inline-flex;align-items:center;justify-content:center;gap:8px">' + ICON_LOGOUT + '<span>Đăng xuất</span></button>' +
+    '</div>'
+  );
+  if ($('#more-logout')) $('#more-logout').onclick = logout;
+};
 
 /* ============================== dashboard ============================== */
 PAGES.dashboard = async function () {
@@ -429,10 +483,32 @@ PAGES.dashboard = async function () {
   const outRows = (d.out_now || []).map(o => '<div class="stat-line"><b style="flex:1">' + h(o.item_name) + '</b><span class="xs muted">' + h(o.warehouse_name) + '</span><span class="badge violet">' + num(o.qty_out) + ' đang ngoài</span></div>').join('');
   const rpRows = (d.repairs || []).map(r => '<div class="stat-line"><b style="flex:1;min-width:0">' + h(r.item_name) + '</b>' + badge('repair', r.status) + '</div>').join('');
 
+  const u = S.user || {};
+  const mobHome =
+    '<div class="mob-home-greet">' +
+      '<div class="mg-hi">Xin chào, ' + h(u.full_name || u.username) + ' (' + h(roleLabel(u.role)) + ')</div>' +
+      '<div class="mg-sub">' + new Date().toLocaleDateString('vi-VN', { weekday: 'long', day: '2-digit', month: '2-digit', year: 'numeric' }) + '</div>' +
+      '<button type="button" class="btn teal pill" id="dash-newshow-mob" style="width:100%;margin-top:10px;font-weight:700">+ Tạo show mới</button>' +
+    '</div>' +
+    '<div class="mob-home-grid">' +
+      '<a class="home-tile" href="#/repairs"><div class="ht-ic">🔧</div><div class="ht-t">Báo hỏng</div><div class="ht-s">' + num(k.broken) + ' hỏng • ' + num(k.open_repairs) + ' đang sửa</div></a>' +
+      '<a class="home-tile" href="#/shows"><div class="ht-ic">🎬</div><div class="ht-t">Lịch show</div><div class="ht-s">' + num(k.open_shows) + ' show đang mở</div></a>' +
+      '<a class="home-tile" href="#/warehouses"><div class="ht-ic">🏬</div><div class="ht-t">Tồn kho</div><div class="ht-s">' + num(k.avail) + ' / ' + num(k.total) + ' sẵn sàng</div></a>' +
+      '<a class="home-tile" href="#/alerts"><div class="ht-ic">🔔</div><div class="ht-t">Cảnh báo</div><div class="ht-s">' + num(k.alerts) + ' cần xử lý</div></a>' +
+    '</div>';
+  const mobUpCards = (d.upcoming || []).length ? (d.upcoming || []).map(s =>
+    '<div class="mob-show-card" data-show="' + s.id + '">' +
+      '<div class="ms-top"><span class="mono xs muted">' + h(s.code) + '</span>' + badge('show', s.status) + '</div>' +
+      '<div class="ms-t">' + h(s.title) + '</div>' +
+      '<div class="ms-s">' + h(dt(s.start_at)) + (s.location ? ' • ' + h(s.location) : '') + '</div>' +
+      '<div class="ms-s">' + (s.owner_name ? 'Phụ trách: ' + h(s.owner_name) + ' • ' : '') + N(s.item_count) + ' thiết bị</div>' +
+    '</div>').join('') : '<div class="muted small" style="padding:12px">Chưa có show sắp tới.</div>';
+
   setView(
     pageHead('Bảng điều khiển', new Date().toLocaleDateString('vi-VN', { weekday: 'long', day: '2-digit', month: '2-digit', year: 'numeric' }) + ' • việc cần xử lý hôm nay',
       '<button class="btn" id="dash-refresh">⟳ Làm mới</button><button class="btn pri" id="dash-newshow">+ Tạo show</button>') +
-    '<div class="grid g-kpi">' +
+    mobHome +
+    '<div class="grid g-kpi" style="margin-top:12px">' +
     kpi('Mã thiết bị', num(k.items), 'đang quản lý', 'k-blue') +
     kpi('Tổng số lượng', num(k.total), 'tất cả kho', 'k-gray') +
     kpi('Khả dụng', num(k.avail), 'sẵn sàng đi show', 'k-green') +
@@ -441,8 +517,9 @@ PAGES.dashboard = async function () {
     kpi('Cảnh báo mở', num(k.alerts), 'cần xử lý', 'k-amber') +
     '</div>' +
     '<div class="grid g-2" style="margin-top:14px">' +
-    '<div class="card"><div class="card-h"><h3>Show sắp tới</h3><div class="spacer"></div><a class="small" href="#/shows">Tất cả →</a></div><div class="card-b flush">' +
-    tbl(['Mã', 'Show', 'Bắt đầu', 'Địa điểm', 'Phụ trách', 'TB', 'Trạng thái'], upRows) + '</div></div>' +
+    '<div class="card"><div class="card-h"><h3>Show sắp tới</h3><div class="spacer"></div><a class="small" href="#/shows">Tất cả →</a></div>' +
+    '<div class="card-b flush desk-only-block">' + tbl(['Mã', 'Show', 'Bắt đầu', 'Địa điểm', 'Phụ trách', 'TB', 'Trạng thái'], upRows) + '</div>' +
+    '<div class="card-b mob-only-block">' + mobUpCards + '</div></div>' +
     '<div class="card"><div class="card-h"><h3>Cảnh báo cần xử lý</h3><div class="spacer"></div><a class="small" href="#/alerts">Tất cả →</a></div><div class="card-b">' +
     (alRows || '<div class="muted small">Không có cảnh báo nào. 👍</div>') + '</div></div></div>' +
     '<div class="grid g-3" style="margin-top:14px">' +
@@ -462,6 +539,7 @@ PAGES.dashboard = async function () {
   });
   $('#dash-refresh').onclick = () => route();
   $('#dash-newshow').onclick = () => showForm();
+  if ($('#dash-newshow-mob')) $('#dash-newshow-mob').onclick = () => showForm();
 };
 
 /* ============================== entity engine ============================== */
@@ -529,7 +607,17 @@ function entityForm(entName, row, done) {
   const fields = (ent.fields || []).map(f => {
     const v = row ? (row[f.name] === null || row[f.name] === undefined ? '' : row[f.name]) : (f.type === 'bool' ? 1 : (f.type === 'select' ? (f.options && f.options[0] ? f.options[0].v : '') : ''));
     let input = '';
-    if (f.type === 'textarea') input = '<textarea class="inp" name="' + f.name + '">' + h(v) + '</textarea>';
+    if (f.type === 'image' || f.name === 'photo') {
+      const hasImg = v && String(v).length > 4;
+      input = '<div class="img-picker" data-img-wrap="' + f.name + '">' +
+        (hasImg ? '<img class="ip-prev" src="' + h(v) + '" alt="Ảnh">' : '<div class="ip-empty">📷</div>') +
+        '<div class="ip-acts">' +
+          '<label class="btn sm teal" style="cursor:pointer;margin:0">Chọn / Chụp ảnh<input type="file" accept="image/*" style="display:none" data-img-file="' + f.name + '"></label>' +
+          '<button type="button" class="btn xs ghost" data-img-clear="' + f.name + '"' + (hasImg ? '' : ' style="display:none"') + '>Xoá ảnh</button>' +
+        '</div>' +
+        '<input type="hidden" name="' + f.name + '" value="' + h(v) + '">' +
+      '</div>';
+    } else if (f.type === 'textarea') input = '<textarea class="inp" name="' + f.name + '" rows="3" placeholder="Nhập ' + h((f.label || 'ghi chú').toLowerCase()) + '...">' + h(v) + '</textarea>';
     else if (f.type === 'select') input = '<select class="inp" name="' + f.name + '">' + (f.options || []).map(o => '<option value="' + h(o.v) + '"' + (String(o.v) === String(v) ? ' selected' : '') + '>' + h(o.l) + '</option>').join('') + '</select>';
     else if (f.type === 'ref') {
       const list = S.look[f.ref] || [];
@@ -538,7 +626,7 @@ function entityForm(entName, row, done) {
     else if (f.type === 'password') input = '<input class="inp" type="password" name="' + f.name + '" placeholder="' + (isNew ? 'Đặt mật khẩu' : 'Để trống nếu không đổi') + '" autocomplete="new-password">';
     else if (f.type === 'num' || f.type === 'money') input = '<input class="inp" type="number" name="' + f.name + '" value="' + h(v) + '">';
     else input = '<input class="inp" name="' + f.name + '" value="' + h(v) + '"' + (f.name === 'code' || f.name === 'pin' ? '' : '') + '>';
-    return '<div class="' + (f.type === 'textarea' ? 'full' : '') + '"><label class="f">' + h(f.label) + (f.req ? ' *' : '') + '</label>' + input + '</div>';
+    return '<div class="' + (f.type === 'textarea' || f.type === 'image' || f.name === 'photo' ? 'full' : '') + '"><label class="f">' + h(f.label) + (f.req ? ' *' : '') + '</label>' + input + '</div>';
   }).join('');
   const m = modal({
     title: (isNew ? 'Thêm mới · ' : 'Sửa · ') + ent.label,
@@ -546,6 +634,59 @@ function entityForm(entName, row, done) {
     body: '<div class="form-grid">' + fields + '</div>' + (ent.noDel ? '' : '') ,
     foot: (row && !ent.noDel && rw(ent.module) ? '<button class="btn dan" id="ef-del">Xoá</button><div class="spacer" style="flex:1"></div>' : '') +
       '<button class="btn" data-x>Đóng</button><button class="btn pri" id="ef-save">Lưu</button>'
+  });
+  // Bind image file pickers with auto resize/compress
+  $$('[data-img-file]', m.root).forEach(inp => {
+    const fn = inp.dataset.imgFile;
+    inp.onchange = () => {
+      const file = inp.files && inp.files[0];
+      if (!file) return;
+      const reader = new FileReader();
+      reader.onload = ev => {
+        const img = new Image();
+        img.onload = () => {
+          const maxW = 800;
+          let w = img.width, hh = img.height;
+          if (w > maxW) { hh = Math.round(hh * maxW / w); w = maxW; }
+          const cv = document.createElement('canvas');
+          cv.width = w; cv.height = hh;
+          cv.getContext('2d').drawImage(img, 0, 0, w, hh);
+          const dataUrl = cv.toDataURL('image/jpeg', 0.78);
+          const wrap = m.root.querySelector('[data-img-wrap="' + fn + '"]');
+          const hid = m.root.querySelector('input[type="hidden"][name="' + fn + '"]');
+          if (hid) hid.value = dataUrl;
+          if (wrap) {
+            const oldPrev = wrap.querySelector('.ip-prev, .ip-empty');
+            if (oldPrev) {
+              const ni = document.createElement('img');
+              ni.className = 'ip-prev'; ni.src = dataUrl; ni.alt = 'Ảnh';
+              oldPrev.replaceWith(ni);
+            }
+            const clr = wrap.querySelector('[data-img-clear]');
+            if (clr) clr.style.display = '';
+          }
+        };
+        img.src = ev.target.result;
+      };
+      reader.readAsDataURL(file);
+    };
+  });
+  $$('[data-img-clear]', m.root).forEach(btn => {
+    const fn = btn.dataset.imgClear;
+    btn.onclick = () => {
+      const wrap = m.root.querySelector('[data-img-wrap="' + fn + '"]');
+      const hid = m.root.querySelector('input[type="hidden"][name="' + fn + '"]');
+      if (hid) hid.value = '';
+      if (wrap) {
+        const oldPrev = wrap.querySelector('.ip-prev');
+        if (oldPrev) {
+          const d = document.createElement('div');
+          d.className = 'ip-empty'; d.textContent = '📷';
+          oldPrev.replaceWith(d);
+        }
+        btn.style.display = 'none';
+      }
+    };
   });
   const collect = () => {
     const out = {};
@@ -618,7 +759,17 @@ PAGES.warehouses = async function (param) {
     }).join('');
     return '<tr><td><b>' + h(it.name) + '</b> <span class="xs muted">' + h(it.abbr || '') + '</span></td>' + tds + '<td class="r"><b>' + num(it.total) + '</b></td></tr>';
   });
-  box.innerHTML = '<div class="card"><div class="card-h"><h3>Tồn kho: khả dụng / tổng</h3><div class="spacer"></div>' +
+  const mobCards = Object.keys(byItem).map(k => {
+    const it = byItem[k];
+    const avTot = Object.values(it.cells).reduce((a, c) => a + N(c.qty_avail), 0);
+    return '<div class="mob-item-card">' +
+      '<div class="mi-ic">📦</div>' +
+      '<div class="mi-b"><div class="mi-t">' + h(it.name) + '</div><div class="mi-s">' + h(it.abbr || '—') + ' • ' + Object.keys(it.cells).length + ' kho</div></div>' +
+      '<div class="mi-q"><b>' + num(avTot) + '</b><span>/ ' + num(it.total) + ' ' + h(it.unit || 'cái') + '</span></div>' +
+    '</div>';
+  }).join('');
+  box.innerHTML = '<div class="mob-only-block">' + (mobCards || '<div class="card"><div class="card-b muted small">Chưa có tồn kho.</div></div>') + '</div>' +
+    '<div class="card desk-only-block"><div class="card-h"><h3>Tồn kho: khả dụng / tổng</h3><div class="spacer"></div>' +
     '<div class="search"><span class="ic">⌕</span><input class="inp" id="mx-q" placeholder="Lọc thiết bị…"></div></div><div class="card-b flush">' +
     tbl(heads, trows) + '</div></div>';
   bindFilter($('#mx-q'), box);

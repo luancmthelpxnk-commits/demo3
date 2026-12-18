@@ -1,4 +1,4 @@
-const CACHE = 'g7-v2-static-1';
+const CACHE = 'vg7-static-2';
 const ASSETS = ['/index.html', '/style.css', '/app.js', '/manifest.json', '/icon-192.png', '/icon-512.png'];
 
 self.addEventListener('install', e => {
