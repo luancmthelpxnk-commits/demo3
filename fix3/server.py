@@ -1146,7 +1146,7 @@ async def api_setup_owner(request: Request, response: Response):
             raise HTTPException(400, f"Mã công ty '{company_code}' đã tồn tại. Vui lòng chọn mã khác.")
         seed_company_defaults(conn, cid, company_name, phone)
         u_cur = conn.execute(
-            "INSERT INTO users(company_id, username, full_name, role, phone, pin, active, created_at, duration_days, expires_at, auto_lock, is_super) VALUES(?,?,?,?,?,?,?,?,?,?,1)",
+            "INSERT INTO users(company_id, username, full_name, role, phone, pin, active, created_at, duration_days, expires_at, auto_lock, is_super) VALUES(?,?,?,?,?,?,?,?,?,?,?,1)",
             (cid, username, full_name, "director", phone, hash_pin(pin), 1, fmt_dt(), 0, "", 0),
         )
         uid = u_cur.lastrowid
